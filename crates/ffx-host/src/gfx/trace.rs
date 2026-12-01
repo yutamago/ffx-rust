@@ -417,6 +417,10 @@ impl Backend for Tee {
     fn name(&self) -> &'static str {
         self.inner.name()
     }
+    #[cfg(windows)]
+    fn detach_surface(&mut self) {
+        self.inner.detach_surface();
+    }
     fn create_device(&mut self, desc: &SwapChainDesc, flags: u32) -> u32 {
         self.emit(|e| {
             e.u8(DEVICE).words(&desc.0).u32(flags);
@@ -465,6 +469,12 @@ impl Backend for Tee {
             let _ = out.flush();
         }
         self.inner.present(sync, flags)
+    }
+    fn back_buffer_size(&self) -> Option<(u32, u32)> {
+        self.inner.back_buffer_size()
+    }
+    fn preserves_present_aspect(&self) -> bool {
+        self.inner.preserves_present_aspect()
     }
     fn back_buffer_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         self.inner.back_buffer_image()
@@ -919,6 +929,24 @@ mod tests {
             self.0.push(format!("present {s} {f}"));
             0
         }
+        fn back_buffer_size(&self) -> Option<(u32, u32)> {
+            Some((640, 360))
+        }
+        fn preserves_present_aspect(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_trace_forwards_present_geometry() {
+        let tee = Tee {
+            inner: Box::new(Log::default()),
+            out: None,
+            buf: Enc::default(),
+            maps: Maps::new(),
+        };
+        assert_eq!(tee.back_buffer_size(), Some((640, 360)));
+        assert!(tee.preserves_present_aspect());
     }
 
     #[test]
