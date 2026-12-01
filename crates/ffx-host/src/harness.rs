@@ -1629,6 +1629,9 @@ fn quit(shared: &Shared) {
         SEEDED_JOBS.load(Ordering::Relaxed),
         CLOTH_WAITS.load(Ordering::Relaxed)
     );
+    if let Err(e) = shared.audio.finish() {
+        eprintln!("audio capture: {e}");
+    }
     crate::platform::get().end_process(0)
 }
 
