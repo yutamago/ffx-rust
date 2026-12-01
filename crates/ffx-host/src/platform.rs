@@ -224,7 +224,7 @@ pub trait Platform: Send + Sync {
     /// last call on this thread (`WM_SIZE`, `WM_ACTIVATE`, `WM_CLOSE`):
     /// window, message, `wParam`, `lParam`. The game-facing side gives
     /// them to the game's procedure before and after each
-    /// [`Platform::peek_message`]; `WM_CLOSE` ends the run.
+    /// [`Platform::peek_message`]. `WM_CLOSE` ends the run on non-Windows desktops.
     fn take_sent(&self) -> Option<[u32; 4]>;
     /// `PeekMessage(window, min, max, remove)`: the next posted message,
     /// if any.
@@ -418,9 +418,7 @@ pub trait Platform: Send + Sync {
     /// none. `ffx-launch` asks Windows the same and passes it as
     /// `--documents`; a frontend that starts the game itself asks here.
     fn documents_folder(&self) -> Option<std::path::PathBuf>;
-    /// A problem shown to the player, in the player's words (the program's
-    /// own; the game's `MessageBoxW` stays a note, as it is in a run of
-    /// `FFX.exe` nobody watches). Returns when the player closed it.
+    /// A host problem shown to the player. Returns when the player closes it.
     fn message_box(&self, title: &str, text: &str, warning: bool);
 
     // ---- the process (any thread) ----------------------------------------

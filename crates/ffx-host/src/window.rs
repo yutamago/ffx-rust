@@ -12,9 +12,9 @@
 //! during the call; `DispatchMessageA/W` and `SendMessageA/W` of a message
 //! for the game's window call it in the executor (emulated or ported),
 //! and the messages the platform *sent* to the window are given to it at
-//! the next `PeekMessage`; a `WM_CLOSE` the platform sent (the player
-//! closed the window) is not given to the game (its handler starts the
-//! launcher): it ends the run. `DestroyWindow` gives the game's procedure
+//! the next `PeekMessage`, including `WM_CLOSE` on Windows so the game's
+//! shutdown can return to the launcher. Other desktops end the run on
+//! close. `DestroyWindow` gives the game's procedure
 //! its `WM_DESTROY`, as Windows does during the call. `DefWindowProcA`
 //! answers the `WM_CREATE` the host made up itself. On the headless
 //! platform the game holds a stand-in window and its procedure never
@@ -80,6 +80,30 @@ fn game_proc(h: u32) -> Option<u32> {
         .and_then(|w| w.iter().find(|&&(x, _)| x == h).map(|&(_, p)| p))
 }
 
+/// Shows the game's owner-bound quit confirmation during interactive Windows play.
+#[cfg(windows)]
+pub(crate) fn quit_confirmation(owner: u32, text: &str, caption: &str, style: u32) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONEXCLAMATION, MB_OKCANCEL, MessageBoxW,
+    };
+
+    if style != (MB_OKCANCEL | MB_ICONEXCLAMATION)
+        || crate::harness::enabled()
+        || crate::harness::background()
+        || !platform::get().windowed()
+        || game_proc(owner).is_none()
+    {
+        return None;
+    }
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let caption: Vec<u16> = caption.encode_utf16().chain([0]).collect();
+    let owner = platform::windows::hwnd(owner);
+    // SAFETY: the live game window is the owner and both strings are terminated.
+    // No window registry lock is held while the dialog pumps native messages.
+    let result = unsafe { MessageBoxW(owner, text.as_ptr(), caption.as_ptr(), style) };
+    Some(result.cast_unsigned())
+}
+
 /// Calls the game's window procedure.
 fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
     let args = Args {
@@ -90,10 +114,10 @@ fn call_game(e: &mut Exec, proc_: u32, m: [u32; 4]) -> u32 {
 }
 
 /// Gives the game's procedure the messages the platform sent since the
-/// last time; `WM_CLOSE` ends the run instead.
+/// last time. Other desktops still end the run on `WM_CLOSE`.
 fn deliver_sent(e: &mut Exec) {
     while let Some(m) = platform::get().take_sent() {
-        if m[1] == WM_CLOSE {
+        if !cfg!(windows) && m[1] == WM_CLOSE {
             e.end(Stop::Milestone("the window was closed (WM_CLOSE)".into()));
             return;
         }
