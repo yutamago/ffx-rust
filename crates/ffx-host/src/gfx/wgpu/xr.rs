@@ -1648,8 +1648,10 @@ mod tests {
             },
             target.size(),
         );
-        queue.submit([enc.finish()]);
-        let bytes = super::super::map_read(device, &out).expect("read back");
+        let index = queue.submit([enc.finish()]);
+        // no game run behind the test: nothing is ever overdue
+        let bytes = super::super::map_read(device, &out, index, &std::sync::Weak::new())
+            .expect("read back");
         [bytes[0], bytes[1], bytes[2], bytes[3]]
     }
 

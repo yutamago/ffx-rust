@@ -1,0 +1,7 @@
+# allow list of the fx-magic gate (tools/replays/draw-fx-magic.txt; docs/drawdiff.md, "Scene gates"), with
+# fx-magic.tolerances.txt (the bounded entries). Baseline: the two hash-mode ORIGINAL runs g-fxmagic-orig /
+# g-fxmagic-orig2 (2026-12-02): they differ in GlobalTime only (1 ulp, battle-magic-3). The entry below is not between
+# the originals: ffx-rust.exe writes what the original leaves stale (as allow/gate/menu.txt).
+[*]
+
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (the original's words are what the caller left, equal between the two original runs; ffx-rust.exe writes the same constant ring in every draw)

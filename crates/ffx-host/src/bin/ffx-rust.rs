@@ -78,13 +78,37 @@ fn player() -> bool {
 /// [`run`] on another).
 fn main() -> ExitCode {
     #[cfg(windows)]
-    ffx_host::platform::windows::attach_console();
+    {
+        ffx_host::platform::windows::attach_console();
+        // a start with no console and no handles (a double-click, the
+        // launcher) leaves its report in ffx-rust.log beside the program
+        if player() {
+            let _ = ffx_host::platform::windows::log_to_file_when_silent();
+        }
+    }
     if player() && std::env::var_os("SteamAppId").is_none_or(|v| v.is_empty()) {
         // SAFETY: the first thing the process does: no other thread exists
         // to read the environment.
         unsafe { std::env::set_var("SteamAppId", ffx_host::player::STEAM_APP_ID) };
     }
-    ffx_host::platform::run_main(run)
+    ffx_host::platform::run_main(guarded)
+}
+
+/// [`run`], with a panic that leaves it in a player's run reported as a
+/// hard stop (`ffx_host::hardstop`): a report file, a message box and
+/// `hardstop::EXIT_CODE`. Any other run lets the panic go on, as before.
+fn guarded() -> ExitCode {
+    match std::panic::catch_unwind(run) {
+        Ok(code) => code,
+        Err(payload) => {
+            if ffx_host::hardstop::armed() {
+                let kind = ffx_host::hardstop::panic_kind(payload.as_ref());
+                ffx_host::hardstop::finish(&kind, &ffx_host::hardstop::Facts::default());
+                return ExitCode::from(ffx_host::hardstop::EXIT_CODE);
+            }
+            std::panic::resume_unwind(payload)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)] // the argument loop and the report
@@ -181,7 +205,7 @@ fn run() -> ExitCode {
             &ffx_host::player::steam_roots(),
         )
     } else {
-        game.or(exe_dir)
+        game.or_else(|| exe_dir.clone())
     };
     let Some(game) = game else {
         if player {
@@ -200,6 +224,11 @@ fn run() -> ExitCode {
     if player && opts.documents.is_none() {
         opts.documents =
             ffx_host::player::documents(ffx_host::platform::get().documents_folder(), &game);
+        // a first start has no settings file: the game would start in
+        // Japanese; the system's language, as the launcher's Play does
+        if let Some(d) = &opts.documents {
+            let _ = ffx_host::player::write_first_language(d, ffx_host::player::system_language());
+        }
     }
     // the draw recording only when it will be written (it grows by every
     // frame's draws)
@@ -240,8 +269,8 @@ fn run() -> ExitCode {
     let t = Instant::now();
     let mut table = ffx_host::ports::table();
     // the mods (docs/mods.md): beside this program and in the game
-    // folder; a player's run takes the enabled ones, other runs only
-    // those FFX_MODS names
+    // folder. The Windows launch wrapper passes paths and a budget, so
+    // it marks its child to use the same mod defaults as a direct start.
     let mut mod_roots: Vec<PathBuf> = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("mods")))
@@ -250,25 +279,68 @@ fn run() -> ExitCode {
     if !mod_roots.contains(&game.join("mods")) {
         mod_roots.push(game.join("mods"));
     }
-    let selection = ffx_host::mods::Selection::from_env(player && replay.is_none());
+    // ffgriever's external file loader keeps its loose game files in
+    // `data/mods` (docs/mods.md, "Using existing FFX mods")
+    let loose = game.join("data").join("mods");
+    if !mod_roots.contains(&loose) {
+        mod_roots.push(loose);
+    }
+    let launcher_defaults = std::env::var_os("FFX_LAUNCH_DEFAULT_MODS").is_some_and(|v| v == "1");
+    let player_run =
+        ffx_host::fixes::is_player_run(player || launcher_defaults, harness, replay.is_some());
+    let selection = ffx_host::mods::Selection::from_env(player_run);
     // mods.toml and the mods' settings beside GameSetting.ini
     let settings = opts.documents.as_deref().map(|d| {
         let sq = ffx_host::files::child(d, "SQUARE ENIX");
         ffx_host::files::child(&sq, "FINAL FANTASY X&X-2 HD Remaster")
     });
+    // a player's run reports a hard stop (docs/player.md): a report file
+    // beside the executable (else the game folder, the settings folder, the
+    // temporary one), a message box, exit code `hardstop::EXIT_CODE`
+    if player_run {
+        let mut dirs: Vec<PathBuf> = exe_dir.iter().cloned().collect();
+        dirs.push(game.clone());
+        dirs.extend(settings.clone());
+        let mut private = vec![(game.clone(), "<game>")];
+        private.extend(exe_dir.clone().map(|d| (d, "<program folder>")));
+        private.extend(opts.documents.clone().map(|d| (d, "<documents>")));
+        ffx_host::hardstop::arm(&dirs, &private);
+    }
+    // the game fixes (docs/fixes.md): on in a player's run whatever mods
+    // run; off in the harness and replays unless FFX_FIXES says
+    ffx_host::fixes::load(&mod_roots, settings.as_deref(), player_run);
+    // the voice language (docs/voice-language.md): GameSetting.ini in a
+    // player's run, FFX_VOICE_LANGUAGE in any; else the text's, as the original
+    ffx_host::voice::load(settings.as_deref(), player_run);
+    // the graphics API (docs/host.md): GameSetting.ini in a player's run,
+    // FFX_HOST_GFX and FFX_HOST_WGPU_BACKEND in any
+    ffx_host::graphics_api::load(settings.as_deref(), player_run, &mut opts.gfx.backend);
+    // restored content (docs/restored-content.md): off unless the player
+    // turned it on (or FFX_RESTORED names it)
+    ffx_host::restored::load(&mod_roots, settings.as_deref(), player_run);
     let mods = ffx_host::mods::setup(&mut table, &mod_roots, settings.as_deref(), &selection);
     // VR's world/UI split (crate::gfx::split): its hooks when a mod asked
     // for VR in its Load or FFX_XR=split
     ffx_host::gfx::split::register(&mut table);
     // the mods' overlay (F8 window, their corner text and keys) in runs
     // with mods that show a player the game: no harness, no replay
-    if ffx_host::overlay::wanted(!mods.mods.is_empty(), harness, replay.is_some()) {
+    if ffx_host::overlay::wanted(mods.runs_other_mods(), harness, replay.is_some()) {
         let found = ffx_host::mods::discover(&mod_roots);
         ffx_host::overlay::init(&found, &mods.mods, settings.as_deref());
     }
+    ffx_host::hardstop::set_mods(&mods.mods.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
     let mut exec = match ffx_host::boot_opts(&game.join("FFX.exe"), table, &opts) {
         Ok(e) => e,
         Err(e) => {
+            if ffx_host::hardstop::armed() {
+                let kind = ffx_host::hardstop::Kind::Host(format!(
+                    "the game could not start from {}: {e}",
+                    game.display()
+                ));
+                ffx_host::hardstop::finish(&kind, &ffx_host::hardstop::Facts::before_start());
+                eprintln!("boot: {e}");
+                return ExitCode::from(ffx_host::hardstop::EXIT_CODE);
+            }
             if player {
                 ffx_host::platform::get().message_box(
                     "ffx-rust",
@@ -280,13 +352,20 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if !mods.mods.is_empty() {
+    #[cfg(feature = "hardstop-test")]
+    ffx_host::hardstop::force::unwind_if_forced();
+    if mods.runs_other_mods() {
         ffx_host::mods::dotnet::booted(&mut exec);
     }
     if let Err(e) = ffx_host::harness::start(exec.shared()) {
         eprintln!("harness: {e}");
         return ExitCode::FAILURE;
     }
+    // the per-edge call counters (FFX_HOST_EDGE_PROF; the harness's `edgeprof`)
+    ffx_host::edge_prof::init_from_env();
+
+    // the per-import counters (FFX_HOST_IMPORT_PROF; the harness's `importprof`)
+    ffx_host::import_prof::init_from_env();
     // the sampler (FFX_HOST_SAMPLE; the harness's `sample reset|stop`)
     if harness {
         ffx_host::sample::start_global(exec.shared());
@@ -335,9 +414,17 @@ fn run() -> ExitCode {
     if count && let Err(e) = exec.count_instructions() {
         eprintln!("count: {e}");
     }
-    let outcome = match exec.run_entry() {
-        Ok(stop) => format!("{stop}"),
-        Err(e) => format!("error: {e}"),
+    // what ended the run: a failure of the main game thread is a hard stop
+    let (outcome, hard) = match exec.run_entry() {
+        Ok(ffx_host::exec::Stop::Failed(why, eip)) => (
+            format!("{}", ffx_host::exec::Stop::Failed(why.clone(), eip)),
+            Some(ffx_host::hardstop::Kind::from_failure(&why, eip)),
+        ),
+        Ok(stop) => (format!("{stop}"), None),
+        Err(e) => (
+            format!("error: {e}"),
+            Some(ffx_host::hardstop::Kind::from_failure(&e.to_string(), 0)),
+        ),
     };
     exec.join_threads(Duration::from_secs(2));
     let syms = ffx_host::report::Symbols::read(&sym);
@@ -368,12 +455,20 @@ fn run() -> ExitCode {
     {
         eprintln!("ports: {e}");
     }
+    ffx_host::hook_hits::flush();
     println!("wall: {:.3} s", t.elapsed().as_secs_f64());
     if count {
         println!(
             "instructions emulated (main thread): {}",
             exec.instructions()
         );
+    }
+    // a player's run that ended on a hard stop: the report, the box, the
+    // distinct exit code (nothing happens in any other run)
+    if let Some(kind) = hard
+        && ffx_host::hardstop::finish(&kind, &ffx_host::hardstop::Facts::read(&exec)).is_some()
+    {
+        return ExitCode::from(ffx_host::hardstop::EXIT_CODE);
     }
     ExitCode::SUCCESS
 }

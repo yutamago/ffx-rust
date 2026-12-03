@@ -1,0 +1,7 @@
+# allow list of the ui-dialogue gate (tools/replays/draw-ui-dialogue.txt; docs/drawdiff.md, "Scene gates"). Baseline:
+# the hash-mode ORIGINAL runs g-uidlg-h-orig / g-uidlg-h-orig2 (2026-12-02) agree in every draw of title and choice
+# (0 differences with no entry at all). The entries an earlier non-hash pair (g-uidlg-orig / -orig2) needed (the animated
+# quad's ring vb0, GlobalTime 7 ulp) did not show in the hash-mode pair and are gone.
+[*]
+
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (the original's words are what the caller left, equal between the two original runs; ffx-rust.exe writes a constant ring)

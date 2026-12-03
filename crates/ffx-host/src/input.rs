@@ -108,6 +108,184 @@ pub fn keyboard(
     (0, Some(state))
 }
 
+/// What the input path tells the player's log (`log::note_always`): each
+/// decision once, a change of a result when it changes, all capped, so a
+/// run that has no working keyboard or pad says why.
+pub(crate) mod trace {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+
+    /// A note per key at most this many times.
+    const CAP: u32 = 12;
+
+    struct State {
+        last: HashMap<String, (i64, u32)>,
+        keys: HashSet<usize>,
+        presses: u32,
+        window_keys: HashSet<u32>,
+        kb_ok: u64,
+        kb_failed: u64,
+        pad_polls: u64,
+        pad_packets: u64,
+        pad_last: u32,
+        summaries: u32,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    fn with<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let mut g = STATE.lock().ok()?;
+        let s = g.get_or_insert_with(|| State {
+            last: HashMap::new(),
+            keys: HashSet::new(),
+            presses: 0,
+            window_keys: HashSet::new(),
+            kb_ok: 0,
+            kb_failed: 0,
+            pad_polls: 0,
+            pad_packets: 0,
+            pad_last: 0,
+            summaries: 0,
+        });
+        Some(f(s))
+    }
+
+    /// Notes `text` when `value` is not what `key` last had (the first time
+    /// included), at most [`CAP`] times per key.
+    pub fn changed(key: &str, value: i64, text: impl FnOnce() -> String) {
+        let say = with(|s| {
+            let e = s.last.entry(key.to_owned()).or_insert((i64::MIN, 0));
+            if e.0 == value || e.1 >= CAP {
+                return false;
+            }
+            *e = (value, e.1 + 1);
+            true
+        })
+        .unwrap_or(false);
+        if say {
+            crate::log::note_always(&format!("input: {}", text()));
+        }
+    }
+
+    /// The window's activation (`WM_ACTIVATE`): each change, the first
+    /// few times.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
+    pub fn activation(window: u32, state: u32) {
+        changed("activate", i64::from(state), || {
+            let what = match state {
+                0 => "inactive",
+                1 => "active",
+                2 => "active by a click",
+                _ => "unknown",
+            };
+            format!("window {window:#x} WM_ACTIVATE: {what}")
+        });
+    }
+
+    /// A game controller or other device arrived (`WM_DEVICECHANGE`); the
+    /// game's rescan follows. Each one is a new value, so the cap is the
+    /// limit.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
+    pub fn device_arrival() {
+        static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        changed("device-arrival", n, || {
+            format!(
+                "a device arrived (WM_DEVICECHANGE #{}): the game rescans for pads",
+                n + 1
+            )
+        });
+    }
+
+    /// The outcome of asking Windows for device notifications.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows platform notes it
+    pub fn device_notification(ok: bool) {
+        static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        changed("device-notify", n, || {
+            format!(
+                "RegisterDeviceNotification {}",
+                if ok { "ok" } else { "failed" }
+            )
+        });
+    }
+
+    /// A key the game's window got as a message (`WM_KEYDOWN`), each virtual
+    /// key noted the first time, 64 at most: the route the keys of the
+    /// mod window and the window's own handling take, not the game's
+    /// (`DirectInput`).
+    pub fn window_key(vk: u32) {
+        let new = with(|s| s.window_keys.insert(vk) && s.window_keys.len() <= 64).unwrap_or(false);
+        if new {
+            crate::log::note_always(&format!(
+                "input: window message: key {vk:#04x} down for the first time"
+            ));
+        }
+    }
+
+    /// One keyboard poll's outcome; every 1,200th poll (about 20 s at 60
+    /// updates a second) a summary line, 30 at most, with `context`.
+    pub fn keyboard_polled(ok: bool, context: impl FnOnce() -> String) {
+        let line = with(|s| {
+            if ok {
+                s.kb_ok += 1;
+            } else {
+                s.kb_failed += 1;
+            }
+            let n = s.kb_ok + s.kb_failed;
+            if n % 1200 != 0 || s.summaries >= 30 {
+                return None;
+            }
+            s.summaries += 1;
+            Some(format!(
+                "input: summary after {n} keyboard polls: {} ok, {} failed, {} distinct keys seen down, {} pad polls with {} state changes; {}",
+                s.kb_ok,
+                s.kb_failed,
+                s.keys.len(),
+                s.pad_polls,
+                s.pad_packets,
+                context()
+            ))
+        })
+        .flatten();
+        if let Some(line) = line {
+            crate::log::note_always(&line);
+        }
+    }
+
+    /// One `XInputGetState` that found a pad, with its packet number.
+    pub fn pad_polled(packet: u32) {
+        let _ = with(|s| {
+            s.pad_polls += 1;
+            if packet != s.pad_last {
+                s.pad_last = packet;
+                s.pad_packets += 1;
+            }
+        });
+    }
+
+    /// The keys a keyboard state has down: each key is noted the first
+    /// time it is seen (its `DIK_*` code), 64 at most.
+    pub fn keys(state: &[u8]) {
+        let new: Vec<usize> = with(|s| {
+            let mut new = Vec::new();
+            for (i, &b) in state.iter().enumerate() {
+                if b & 0x80 != 0 && s.keys.insert(i) && s.keys.len() <= 64 {
+                    new.push(i);
+                }
+            }
+            s.presses += u32::try_from(new.len()).unwrap_or(0);
+            new
+        })
+        .unwrap_or_default();
+        for k in new {
+            crate::log::note_always(&format!(
+                "input: keyboard key {k:#04x} down for the first time"
+            ));
+        }
+    }
+}
+
 /// The game's `DIDATAFORMAT` (32-bit: size, object size, flags, data
 /// size, object count, objects; each object 16 bytes: `pguid`, offset,
 /// type, flags).
@@ -200,10 +378,40 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
     let mut mem = e.mem();
     let r = match name {
         "SetDataFormat" => {
-            let f = read_format(&mem, a[1])?;
-            host.input_set_format(dev, &f)?
+            let Some(f) = read_format(&mem, a[1]) else {
+                trace::changed(&format!("fmt{dev}"), -1, || {
+                    format!(
+                        "device {dev:#x} SetDataFormat: the game's format at {:#x} is unreadable",
+                        a[1]
+                    )
+                });
+                return None;
+            };
+            let r = host.input_set_format(dev, &f)?;
+            trace::changed(&format!("fmt{dev}"), i64::from(r), || {
+                format!(
+                    "device {dev:#x} SetDataFormat: {} objects, {} bytes, flags {:#x}: {:#x}",
+                    f.objects.len(),
+                    f.data_size,
+                    f.flags,
+                    hr(r)
+                )
+            });
+            r
         }
-        "SetCooperativeLevel" => host.input_set_cooperative_level(dev, a[1], a[2])?,
+        "SetCooperativeLevel" => {
+            let r = host.input_set_cooperative_level(dev, a[1], a[2])?;
+            trace::changed(&format!("coop{dev}"), i64::from(r), || {
+                format!(
+                    "device {dev:#x} SetCooperativeLevel(window {:#x}, flags {:#x}): {:#x}; {}",
+                    a[1],
+                    a[2],
+                    hr(r),
+                    host.input_context(a[1])
+                )
+            });
+            r
+        }
         "SetProperty" | "GetProperty" => {
             if a[2] == 0 {
                 return Some(0x8007_0057);
@@ -224,15 +432,51 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
             }
             r
         }
-        "Acquire" | "Unacquire" | "Poll" => host.input_call(dev, call_of(name))?,
+        "Acquire" | "Unacquire" | "Poll" => {
+            let r = host.input_call(dev, call_of(name))?;
+            if name != "Poll" {
+                trace::changed(&format!("{name}{dev}"), i64::from(r), || {
+                    format!(
+                        "device {dev:#x} {name}: {:#x}; {}",
+                        hr(r),
+                        host.input_context(0)
+                    )
+                });
+            }
+            r
+        }
         "GetDeviceState" => {
             let size = a[1].min(4096) as usize;
             let state = host.input_state(dev, size)?;
             if size == 256 {
                 let mut held = [0u8; 256];
                 crate::harness::keyboard_state(&mut held);
+                match &state {
+                    Ok(s) => {
+                        trace::changed(&format!("kb{dev}"), 0, || {
+                            format!("keyboard {dev:#x} GetDeviceState: ok")
+                        });
+                        trace::keys(s);
+                        trace::keyboard_polled(true, || host.input_context(0));
+                    }
+                    Err(r) => {
+                        trace::changed(&format!("kb{dev}"), i64::from(*r), || {
+                            format!(
+                                "keyboard {dev:#x} GetDeviceState failed: {:#x}; {}",
+                                hr(*r),
+                                host.input_context(0)
+                            )
+                        });
+                        trace::keyboard_polled(false, || host.input_context(0));
+                    }
+                }
                 let (r, mut out) =
                     keyboard(Some(state.as_deref().map_err(|&r| r)), &held, harness());
+                if crate::restored::any()
+                    && let Some(o) = out.as_mut()
+                {
+                    crate::restored::poll_hotkeys(o);
+                }
                 // the mods' window types into a text field: the game reads
                 // no key held (crate::overlay)
                 if crate::overlay::keyboard_taken()
@@ -245,6 +489,18 @@ pub fn device_call(e: &mut Exec, name: &str, a: &[u32]) -> Option<u32> {
                 }
                 r
             } else {
+                let key = format!("state{dev}");
+                match &state {
+                    Ok(_) => trace::changed(&key, 0, || {
+                        format!("device {dev:#x} GetDeviceState ({size} bytes): ok")
+                    }),
+                    Err(r) => trace::changed(&key, i64::from(*r), || {
+                        format!(
+                            "device {dev:#x} GetDeviceState ({size} bytes) failed: {:#x}",
+                            hr(*r)
+                        )
+                    }),
+                }
                 match state {
                     Ok(s) => {
                         if a[2] != 0 {
@@ -317,15 +573,15 @@ pub fn create_device(handle: u32, guid: u128) -> Result<(), u32> {
     }
     match platform::get().input_open(handle, guid) {
         Ok(name) => {
-            crate::log::note(&format!(
-                "input: {name} {} on the host's DirectInput",
+            crate::log::note_always(&format!(
+                "input: device {handle:#x} {name} {} on the host's DirectInput",
                 crate::com::iid_text(guid)
             ));
             Ok(())
         }
         Err(r) => {
-            crate::log::note(&format!(
-                "input: no host device for {}: {:#x}",
+            crate::log::note_always(&format!(
+                "input: device {handle:#x}: no host device for {}: {:#x}",
                 crate::com::iid_text(guid),
                 hr(r)
             ));
@@ -377,6 +633,29 @@ pub fn controllers(class: u32, flags: u32) -> Vec<Vec<u8>> {
     } else {
         Vec::new()
     };
+    // the platform's list, as when the real devices alone are used
+    if real {
+        trace::changed("enum", i64::try_from(list.len()).unwrap_or(0), || {
+            let names: Vec<String> = list
+                .iter()
+                .map(|p| {
+                    let w =
+                        |at: usize| u32::from_le_bytes([p[at], p[at + 1], p[at + 2], p[at + 3]]);
+                    format!(
+                        "type {:#x} vendor {:#06x} product {:#06x}",
+                        w(0x24) & 0xff,
+                        w(0x14) & 0xffff,
+                        w(0x14) >> 16
+                    )
+                })
+                .collect();
+            format!(
+                "EnumDevices(class {class}, flags {flags:#x}) offers {} game controllers: {}",
+                list.len(),
+                names.join("; ")
+            )
+        });
+    }
     if !vr {
         return list;
     }
@@ -590,6 +869,79 @@ pub fn enum_objects(e: &mut Exec, args: &Args) -> Ret {
     Ret::eax(0)
 }
 
+/// The `XInput` slots (0 to 3) the game can poll.
+const XINPUT_SLOTS: u32 = 4;
+
+/// The `xinput-slot-order` fix (`docs/fixes.md`): the `XInput` slot of the
+/// game's pad index `logical`, the n-th connected slot in `connected`.
+/// `Input_AddPadDevice` (`0x006240e0`) numbers the pads in the order it
+/// finds them, not by their slot (docs/formats/platform.md), so the only
+/// controller, in slot 1, is the game's pad 0.
+#[must_use]
+pub fn slot_for(connected: [bool; 4], logical: u32) -> Option<u32> {
+    (0..XINPUT_SLOTS)
+        .filter(|&s| connected[s as usize])
+        .nth(logical as usize)
+}
+
+/// How long a slot found empty is left alone before it is probed again:
+/// polling an empty `XInput` slot is slow on Windows, and the game polls
+/// every index at every frame.
+const EMPTY_RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When each slot was last found empty (`None`: connected, or not probed).
+type EmptySince = [Option<std::time::Instant>; 4];
+
+/// The slot the platform is asked about for the game's index `user`:
+/// `user` itself without the fix (the original), else [`slot_for`] over the
+/// slots `connected` answers for, probed only as far as needed (a pad in
+/// slot 0 costs no more than the original's poll). A slot found empty is
+/// not probed again for [`EMPTY_RECHECK`] (`empty`, read at `now`), so with
+/// no pad the fix costs less than the original's four polls; a pad plugged
+/// in is seen within that second. `None`: no such pad.
+fn real_slot(
+    fix: bool,
+    user: u32,
+    empty: &mut EmptySince,
+    now: std::time::Instant,
+    mut connected: impl FnMut(u32) -> bool,
+) -> Option<u32> {
+    if !fix {
+        return Some(user);
+    }
+    let mut mask = [false; 4];
+    let mut seen = 0;
+    for s in 0..XINPUT_SLOTS {
+        let i = s as usize;
+        if empty[i].is_some_and(|t| now.saturating_duration_since(t) < EMPTY_RECHECK) {
+            continue;
+        }
+        if connected(s) {
+            empty[i] = None;
+            mask[i] = true;
+            seen += 1;
+            if seen > user {
+                break;
+            }
+        } else {
+            empty[i] = Some(now);
+        }
+    }
+    slot_for(mask, user)
+}
+
+/// [`real_slot`] against the platform's pads, with the fix's flag.
+fn platform_slot(user: u32) -> Option<u32> {
+    static EMPTY: std::sync::Mutex<EmptySince> = std::sync::Mutex::new([None; 4]);
+    let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::XinputSlotOrder);
+    let mut empty = EMPTY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    real_slot(fix, user, &mut empty, std::time::Instant::now(), |s| {
+        platform::get().xinput_state(s).is_ok()
+    })
+}
+
 /// `XInputGetState(user, &state)`: the host's pad (`XINPUT_STATE`, 16
 /// bytes in both builds), with the VR controllers ([`xinput_answer`]); no
 /// host pad when the real devices are not used.
@@ -602,11 +954,37 @@ pub fn xinput_get_state(e: &mut Exec, args: &Args) -> Ret {
     let vr_user = *VR_USER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let real = if real() {
-        platform::get().xinput_state(user)
+    let host = real();
+    let real = if host {
+        platform_slot(user).map_or(Err(NOT_CONNECTED), |slot| {
+            platform::get().xinput_state(slot)
+        })
     } else {
         Err(NOT_CONNECTED)
     };
+    if host {
+        trace::changed(
+            &format!("xinput{user}"),
+            real.as_ref().map_or_else(|&r| i64::from(r), |_| 0),
+            || match &real {
+                Ok(_) => format!("XInputGetState({user}): connected"),
+                Err(r) => format!("XInputGetState({user}): {r}"),
+            },
+        );
+    }
+    if let Ok(s) = &real {
+        trace::pad_polled(u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+        // the pad's buttons: each new combination, a few
+        let buttons = i64::from(u16::from_le_bytes([s[4], s[5]]));
+        let far =
+            |at: usize| i64::from(i16::from_le_bytes([s[at], s[at + 1]]).unsigned_abs() > 8000);
+        let sticks = far(8) | far(10) << 1;
+        trace::changed(&format!("xbuttons{user}"), buttons | sticks << 16, || {
+            format!(
+                "XInputGetState({user}): buttons {buttons:#06x}, left stick off centre bits {sticks}"
+            )
+        });
+    }
     let answer = xinput_answer(
         user,
         real,
@@ -637,7 +1015,9 @@ pub fn xinput_set_state(e: &mut Exec, args: &Args) -> Ret {
     e.mem().read_bytes(a(args, 1), &mut v);
     let user = a(args, 0);
     let real = if real() {
-        platform::get().xinput_set_state(user, v)
+        platform_slot(user).map_or(NOT_CONNECTED, |slot| {
+            platform::get().xinput_set_state(slot, v)
+        })
     } else {
         NOT_CONNECTED
     };
@@ -676,7 +1056,20 @@ fn is_xinput_device(e: &mut Exec, args: &Args) -> Ret {
             .call_original(IS_XINPUT, Conv::Cdecl, args)
             .unwrap_or(Ret::eax(0));
     }
-    let yes = data1 != 0 && platform::get().xinput_ids().contains(&ids);
+    let host_ids = platform::get().xinput_ids();
+    let yes = data1 != 0 && host_ids.contains(&ids);
+    trace::changed(&format!("isx{data1:08x}"), i64::from(yes), || {
+        format!(
+            "Input_IsXInputDevice(vendor {:#06x}, product {:#06x}) -> {yes}; the host's XInput devices: {}",
+            data1 & 0xffff,
+            data1 >> 16,
+            host_ids
+                .iter()
+                .map(|(v, p)| format!("{v:#06x}/{p:#06x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    });
     Ret::eax(u32::from(yes))
 }
 
@@ -715,6 +1108,101 @@ pub fn register(t: &mut Table) {
 mod tests {
     use super::*;
     use ffx_bridge::VecMem;
+
+    #[test]
+    fn slot_for_picks_the_nth_connected_slot() {
+        let only_slot_1 = [false, true, false, false];
+        assert_eq!(slot_for(only_slot_1, 0), Some(1));
+        assert_eq!(slot_for(only_slot_1, 1), None);
+        let gap = [true, false, true, false];
+        assert_eq!(slot_for(gap, 0), Some(0));
+        assert_eq!(slot_for(gap, 1), Some(2));
+        assert_eq!(slot_for(gap, 2), None);
+        assert_eq!(slot_for([false; 4], 0), None);
+        assert_eq!(slot_for([true; 4], 3), Some(3));
+        assert_eq!(slot_for([true; 4], 4), None);
+    }
+
+    #[test]
+    fn real_slot_follows_the_connected_pad_with_the_fix() {
+        let now = std::time::Instant::now();
+        let mut probed = Vec::new();
+        let on = |present: [bool; 4], user, probed: &mut Vec<u32>| {
+            real_slot(true, user, &mut [None; 4], now, |s| {
+                probed.push(s);
+                present[s as usize]
+            })
+        };
+        assert_eq!(on([false, true, false, false], 0, &mut probed), Some(1));
+        assert_eq!(probed, [0, 1], "stops at the pad it wants");
+        assert_eq!(on([false, true, false, false], 1, &mut Vec::new()), None);
+        assert_eq!(on([true, false, true, false], 1, &mut Vec::new()), Some(2));
+        assert_eq!(on([false; 4], 0, &mut Vec::new()), None);
+        // slot 0 still costs the one probe the original makes
+        probed.clear();
+        assert_eq!(on([true, true, false, false], 0, &mut probed), Some(0));
+        assert_eq!(probed, [0]);
+    }
+
+    #[test]
+    fn real_slot_leaves_empty_slots_alone_for_a_second() {
+        use std::time::Duration;
+        let t0 = std::time::Instant::now();
+        let mut empty = [None; 4];
+        let mut probes = 0;
+        // no pad, the game polls users 0 to 3: the first call probes all four
+        for user in 0..4 {
+            let got = real_slot(true, user, &mut empty, t0, |_| {
+                probes += 1;
+                false
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(probes, 4, "one probe per slot, as many as the original");
+        // within the second: no probes at all
+        let soon = t0 + Duration::from_millis(900);
+        for user in 0..4 {
+            assert_eq!(
+                real_slot(true, user, &mut empty, soon, |_| {
+                    probes += 1;
+                    false
+                }),
+                None
+            );
+        }
+        assert_eq!(probes, 4, "empty slots are not probed again at once");
+        // a pad plugged into slot 2 is seen after the second
+        let later = t0 + Duration::from_millis(1100);
+        let got = real_slot(true, 0, &mut empty, later, |s| s == 2);
+        assert_eq!(got, Some(2));
+        // and a connected slot is probed at every call
+        let mut again = 0;
+        let got = real_slot(true, 0, &mut empty, later, |s| {
+            again += 1;
+            s == 2
+        });
+        assert_eq!(got, Some(2));
+        assert_eq!(again, 1, "slots 0 and 1 were just found empty");
+    }
+
+    #[test]
+    fn real_slot_is_the_index_without_the_fix() {
+        let mut probes = 0;
+        for user in 0..4 {
+            let got = real_slot(
+                false,
+                user,
+                &mut [None; 4],
+                std::time::Instant::now(),
+                |_| {
+                    probes += 1;
+                    true
+                },
+            );
+            assert_eq!(got, Some(user), "the original passes the index on");
+        }
+        assert_eq!(probes, 0, "no probing without the fix");
+    }
 
     #[test]
     fn the_real_devices_are_used_off_the_background_harness_on_windows() {
@@ -763,6 +1251,46 @@ mod tests {
         // no real device (the stand-in): the test's keys, as before
         let (hr, out) = keyboard(None, &held, false);
         assert_eq!((hr, out.unwrap()), (0, held.to_vec()));
+    }
+
+    #[test]
+    fn the_input_notes_say_each_change_once_and_stop_at_the_cap() {
+        let said = |text: &str| {
+            crate::log::notes()
+                .iter()
+                .filter(|n| n.ends_with(text))
+                .count()
+        };
+        trace::changed("test-change", 1, || "test-change one".into());
+        trace::changed("test-change", 1, || "test-change one".into());
+        trace::changed("test-change", 2, || "test-change two".into());
+        trace::changed("test-change", 1, || "test-change one".into());
+        assert_eq!(said("test-change one"), 2);
+        assert_eq!(said("test-change two"), 1);
+        for v in 0..40 {
+            trace::changed("test-cap", v, || format!("test-cap {v}"));
+        }
+        let capped = crate::log::notes()
+            .iter()
+            .filter(|n| n.contains("input: test-cap "))
+            .count();
+        assert_eq!(capped, 12);
+        // a key is noted the first time it is down
+        let mut state = [0u8; 256];
+        state[0x2e] = 0x80;
+        trace::keys(&state);
+        trace::keys(&state);
+        assert_eq!(said("keyboard key 0x2e down for the first time"), 1);
+    }
+
+    #[test]
+    fn a_device_arrival_is_noted() {
+        trace::device_arrival();
+        assert!(
+            crate::log::notes()
+                .iter()
+                .any(|n| n.contains("a device arrived (WM_DEVICECHANGE #"))
+        );
     }
 
     #[test]

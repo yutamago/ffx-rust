@@ -97,6 +97,12 @@ XInput is not used: the game creates XInput devices only for controllers
 found while enumerating DirectInput devices at start-up
 (`0x006240e0`), so without one it never calls `XInputGetState`.
 
+**Import counts.** The standalone harness's `importprof [on|off]` command
+(or `FFX_HOST_IMPORT_PROF=1` at start) counts calls and, for `memcpy`,
+`memmove` and `memset`, bytes per import. A bare `importprof` replies with
+the top 24 as `DLL!name=calls/bytes` and resets them. See `docs/host.md`,
+"Import counts".
+
 ## Input facts
 
 `Input_BuildPadMap` (`0x006315c0`) pairs each of the 81 bindings
@@ -152,6 +158,26 @@ with `key` (arrows `c8`/`d0`/`cb`/`cd`, Enter `1c`, Esc `01`).
   4.3-5.2 s), with no key presses to lose, and the state matches the menu
   path's (the replays give the recorded originals' events and
   screenshots). The replays use it; `load N` (list entry N) stays.
+- `ffx-host` refuses a load while a battle stands (`g_BtlStatus`
+  `0x0112a8e0` not 0): `loadsave` and `devsave` answer `err a battle stands
+  ...`. The Load menu is only reachable from the title; sent mid-battle,
+  the load jumps the map under the running battle and the update never
+  ends. Traced (2026-12-03, a build with temporary prints, save 29 then an
+  `encounter`, one hang in three runs): the main thread spins in
+  `Chr_WrapAngle` (`0x0082ba70`, under `Ch_GetRot`, `MsGetChrDir`,
+  `MsGetDirDivide`, whose callers are the natives `0x700d` and `0x702c`)
+  on a character rotation of -3.26e36 (`0xfc1ce8d0`): a step of
+  6.283184 cannot change a value that large, so the loop has no exit. The
+  original's `Chr_WrapAngle` has the same loop (`ffx-oracle`
+  `chara.rs`, `the_original_wrap_angle_never_ends_for_a_huge_angle`: it
+  runs out of instructions on that value and on infinities), so the port
+  is not what loops. Open: that a real FFX.exe run reaches the same
+  rotation after the same mid-battle load was not run (the hook build was
+  not tried); the load is refused as a harness precondition. End the
+  battle first (`autobattle`, `waitstate battle-ended`). `ffx-hook`'s own
+  `loadsave` and `devsave` (the commands `ffx-harness` sends to the
+  original) have no such guard. No replay in `tools/replays` loads after a
+  battle starts.
 - Developer saves: `devsave <n>` (replay line `load devsave N [script]
   [lockstep]`) loads one of the 110 saves the developers left in the
   archive, by their own loader ("Developer saves" below).
@@ -1524,6 +1550,118 @@ things:
   `animate`, so the hold is the first boundary entered after the command;
   18 of 18 runs matched after that.
 
+Where the original's mixer starts (2026-12-02, audio lane). The original's
+FMOD `EventSystem::update` ran in two modes at the start of a `load
+direct` capture. In one, the first update came at the boundary of the
+load (`audiomark start` says `updates 1`, sample 1,600). In the other,
+FMOD updated every frame from the boot on, and the mark says `updates`
+equal to its frame (158 to 163 in six menu-browse runs). In that mode
+the title's sounds and the load's fade-in are as many blocks into their
+mix at the mark as the boot took frames, so two runs differ from the
+first sample (menu-browse, 96,064 of 658,743 frames, largest difference
+0.0055). Which FFX.exe code path decides is not identified.
+
+`FFX_AUDIO_HOLD=1` (`tools/replays/run-all.sh --audio` sets it) holds the
+mixer in both the hook (`audio_wav::event_system_update` returns without
+calling FMOD) and the Rust host (`Audio::release`): no mixing and no
+count until the harness loads a save (`loadsave` or `devsave`, after the
+load took) or marks `audiomark start`. Without the variable, or without
+a harness, the mixer runs from the start. Held, both clocks start at
+the same place: menu-browse's marks say sample 1,600 on the original and
+on the port (the old reference started at 1,600 and the port at 244,800).
+Holding only until `audiomark start` does not work: the load needs
+FMOD's updates (event-besaid waits 3,001 frames for `memochek.ebp` and
+the replay dies, menu-browse's connection resets), so the release stays
+at the load.
+
+menu-browse. The held original repeats against itself (two runs,
+identical, 658,871 frames). The held port differed from it in 1,457
+frames (largest 1.2e-10) in the last block of the title music's fade:
+the mixer's start ramp ends at the voice's gain, and a voice whose
+volume is below the silence threshold (2e-5) is silenced, but a ramp that
+ended on such a volume left the gain at the last ramp step instead of
+zero. `Voice` in `crates/ffx-sound/src/mixer.rs` now ends such a ramp
+at zero (test `a_ramp_to_a_volume_below_silent_ends_silent`).
+The rule is the mixer's own threshold applied to the ramp's end, measured
+against the original's FMOD captures, not read from an FFX.exe address
+(the mixer is FMOD's, in FMODEx.dll; the capture is the only reference).
+The change applies to every voice, so the other audio replays were run
+with it: menu-browse, event-besaid and battle-attack match both stored
+references with 0 differing frames in the same-build run listed under
+"Rust port against the original with the hold" below (menu-browse's 1,457
+differing frames are the ones this change removed). The replays need the
+references in `~/ffx-work/replay-audio`, which are not on the machine the
+rc6.1 merge was checked on, so that run was not repeated there; the
+mixer's own tests were (`cargo test -p ffx-sound`).
+
+battle-attack. The first held originals did not repeat against
+themselves (96,064 frames, largest 0.0055). That was the start: of two
+back-to-back runs the first had its first update after the mark
+(`updates 0`, sample 0) and the second before it (`updates 1`, sample
+1,600), and compared with a window aligned at the marks they are a block
+apart. A run with the update before the mark (mark at frame 161, 154 in
+the port) matches the port sample for sample over its whole length
+(1,583,543 frames, 0 differing). Runs whose `loadsave` came late (mark at
+frame 189 or 199) also differ from those in the first 31 blocks after the
+mark, largest 0.017, and are identical after that: the game's state at
+the mark depends on how many frames the boot took, which the replay does
+not pin.
+
+The start timing is therefore not pinned by the hook: whether the first
+FMOD update falls before or after `audiomark start` is a race between the
+release at the load and the `FmodManager` thread, and it was not removed.
+What was measured (2026-12-02, after the two start timings above): four
+further held originals of battle-attack (two `--record` pairs) all had
+the update before the mark (`updates 1`, sample 1,600, mark at frame 160
+to 162), so the stored pair agrees with itself and the port matches it.
+Four runs do not bound the race, and a re-record that lands the other way
+would store a pair the port cannot match. `run-all.sh --audio --record`
+prints the pair's start mark and warns when it differs from the stored
+reference's, so a flipped pair is seen at record time; when the two runs
+of a pair disagree it stores nothing. The `--audio` gate for battle-attack
+compares against that one start timing only.
+
+Rust port against the original with the hold (`run-all.sh --audio`,
+2026-12-02, same build), frames compared and differing frames: menu-browse
+658,871 and 0 (both references), event-besaid 1,216,000 and 0, movie-fmv
+510,400 and 0, battle-shout 671,863 and 0, battle-attack 1,583,543 and 0.
+The earlier event-besaid, movie-fmv and battle-shout references were the
+every-frame recordings from before the hold (event-besaid's mark said
+`updates` equal to its frame, 223), and the held port matched the first two
+of them too, with the clocks apart at the mark (event-besaid 356,800 on
+the original, 104,000 on the port); why the windows agree although the
+phase differs was not traced (probably the window's sounds all start after
+the mark). battle-shout's port run had no capture then. Those references
+were replaced. The held originals of event-besaid
+(mark at sample 102,400, 64 updates), movie-fmv (275,200) and
+battle-shout (188,800) were recorded with the hold released at the load
+and each pair repeats sample for sample (1,216,000, 510,400 and 671,863
+frames); the port matches both stored references of each. The
+event-besaid port's mark is at sample 104,000 against the original's
+102,400, one block of 1,600 apart in where the window starts, and the
+windows are identical.
+
+battle-ifrit needs save slot 5, which this checkout does not have: it was
+not run, its reference is the old one, and its `--audio` run is
+unverified under the hold (its Thunder Plains music keeps the phase real
+time gave it, below).
+
+Cases the hold does not cover: a replay with neither a `loadsave` /
+`devsave` that took nor an `audiomark start` never releases the hold, so
+its WAV stays empty (a failed load does not release; its retry does).
+The release from `audiomark start` runs with the main thread held at the
+boundary, as the mark itself does, so in lockstep it is at a boundary; the
+hold is tested only for its state (`audio_wav.rs`, `the_hold_needs_the_variable_a_harness_and_a_file`,
+`release_ends_the_hold_and_can_repeat`), the rest by the replays above.
+
+The mixer's ramp rule (a ramp ending below the silence threshold ends
+at zero) rests on one measured ramp, the title music's last block in
+menu-browse (target 2.2e-9). The unit test only checks the rule, with no
+vector from the original. The five replays match with the rule on, but
+none was shown to contain another ramp that ends between about 1e-9 and
+2e-5, where the original's behavior is not measured.
+
+
 Under Fahrenheit (ffx-remix's test installs, `fhstage0.exe`, 2026-11-07),
 after `lockstep on` FMOD stopped ticking: the marks' sample and update
 counts stayed put from the first mark on, although every marks file said
@@ -2435,6 +2573,15 @@ each replay 3,600 s and each reply as long (`FFX_REPLAY_TIMEOUT`,
 overlay call counts; `--record` is refused (only the original code
 records).
 
+The game fixes (`docs/fixes.md`) are off in the harness and in replays:
+`ffx-rust.exe` under `FFX_HARNESS` or `--replay` is not a player's run, so
+neither the shipped defaults nor the player's `settings.toml` apply, and a
+fix never shows up as a replay difference. `run-all.sh` and
+`scene-gate-capture.sh` also set `FFX_FIXES=none` themselves, so an
+`FFX_FIXES` left in the shell does not leak in; `FFX_REPLAY_FIXES=<list>`
+runs them with those fixes on purpose (to see what a fix changes). A test
+that starts the harness by hand can set `FFX_FIXES` the same way.
+
 - **Launch.** `Options::rust` (default from `FFX_HARNESS_EXE=rust`) adds
   `--rust` to `tools/run-game.sh`, which builds `ffx-rust.exe`
   (`tools/build-host.sh`), copies it into the slot's instance folder (its
@@ -2455,8 +2602,9 @@ records).
   archive reader under `debugLoadForViewer` in the table,
   `crates/ffx-host/src/devsave.rs`; "Developer saves"), `trace`, `events`,
   `read`, `readp`, `readabs`, `write`, `writep`, `keys`, `key`, `pad`,
-  `press`, `shot`, `gfxcapture`, `notes` (the run's notes so far, a
-  failed game thread among them, listed as `events` lists), `stacks`
+  `press`, `shot`, `fresh start|stop` (the successful-present write
+  counter, below), `gfxcapture`, `notes` (the run's notes so far, a failed
+  game thread among them, listed as `events` lists), `stacks`
   (every game thread's emulated call stack on one line, threads apart by
   ` | `: first the clock's state, the render lock's owner, recursion and
   waiters and the loader's two request lists; then per thread its role
@@ -2542,6 +2690,28 @@ records).
   later one, into a 32-bit BMP; the reply says `update <n>`, as the hook's.
   With the null device (`--gfx-null`) there is nothing to read and `shot`
   fails.
+- **Fresh presents.** `fresh start` arms a write-eligibility counter. Its
+  reply gives the current host Present-call count and says the next boundary
+  is ignored; the first later successful `S_OK`, non-test `Present` is the
+  baseline, so writes before it are discarded. Each later successful
+  `S_OK`, non-test `Present` closes a measured interval. `fresh stop` replies
+  `ok fresh <eligible>/<total> presents; <commands> write-eligible
+  commands; <ns> ns`: eligible counts intervals with at least one recognized
+  command targeting the swap-chain back buffer, total counts all complete
+  successful intervals, commands counts those eligible commands, and elapsed
+  time runs from the baseline through the last complete interval. Stopping
+  drops any incomplete interval. The counter recognizes draws, clears,
+  updates, copies and resolves. It does not read pixels, prove pixel changes,
+  observe scanout, or count shader UAV/compute and other uninstrumented writes.
+  The result is a game-side submission rate; it does not establish monitor
+  refresh or displayed FPS.
+
+  For a wall-clock cadence probe, set `FFX_HOST_CLOCK=real` and leave
+  lockstep off; fast or virtual-clock runs measure how quickly the host can
+  process frames, not real-time cadence. To use wgpu without a window, set
+  `FFX_HOST_PLATFORM=headless` and `FFX_HOST_GFX=wgpu`. The harness `notes`
+  command reports the chosen adapter, backend and driver in its `gfx wgpu:`
+  note; `FFX_HOST_WGPU_ADAPTER` can select an adapter by name substring.
 - **Draw streams.** `gfxcapture <dir>` writes ffx-rust's recording so far
   (`capture.ffxgfx` from the first `Present`, `calls.txt`); the recording
   is kept only with `FFX_HOST_GFX_RECORD=1` (it grows by every frame's
@@ -2564,9 +2734,12 @@ records).
   buffers' hashes, index buffers' bytes, the dynamic buffers' bytes at the
   window's start; region copies and resolves left out of the frames, as
   the hook's capture has only `CopyResource`), the `World` message (the last `.ebp` opened, the
-  camera) and the frames, plus `frames.txt`. No `hashes.txt` (target
-  contents need GPU read-backs): `tools/scene-gate.sh` runs drawdiff alone
-  for such a run. The present of the update the capture waits for is not
+  camera) and the frames, plus `frames.txt`. With `hash`: a partial
+  `hashes.txt` (`frame`, `t` and `p backbuffer` lines: the layer reads the
+  current colour and depth targets back when the game binds others, and the
+  back buffer before the present; `tools/scene-gate.sh` compares them with
+  `tools/compare-captures.py`, drawdiff the rest). A run without `hash` is
+  compared by drawdiff alone. The present of the update the capture waits for is not
   held in lockstep: its frame is taken inside that present, and the
   script's `gfxcapture result` waits at that update's boundary.
 - **How far it gets (2026-10-29, host-pc2).** The 64-bit build
@@ -2652,6 +2825,243 @@ home `DIR/<step>/home` (default DIR `~/ffx-work/saves-roundtrip/<time>`):
   `saves-read-<n>.bmp`) and, for `ffx-rust.exe`, its `ffx-rust.log` are in
   `DIR/<step>/`.
 
+## Replays on Windows
+
+The replay scripts (`tools/replays/run-all.sh`, `tools/scene-gate*.sh`,
+`tools/run-game.sh`) also run natively from Git Bash, against Windows paths,
+with no WSL:
+
+```bash
+. tools/windows-env.sh          # FFX_BASH, FFX_PYTHON, the wslpath shim (tools/windows/wslpath, cygpath)
+export FFX_GAME_DIR='F:\Steam\steamapps\common\FINAL FANTASY FFX&FFX-2 HD Remaster'
+export FFX_INSTANCES_DIR=/f/ffx-replays/instances   # on the game's drive: the instances are hard links
+export FFX_HARNESS_DIR=... FFX_GAME_SLOT_DIR=...    # the harness's own folders (default ~/ffx-work/...)
+export FFX_SNAP_DIR='A:\ffx-replays\snap'           # Windows form: run folders (default %TEMP%\ffx-snap)
+export FFX_REPLAY_SHOTS=... FFX_REPLAY_SHOTS_EXTRA=... FFX_REPLAY_AUDIO=... FFX_CAPTURES=...  # the recordings
+export FFX_NO_BUILD=1 FFX_HOOK_DLL=... FFX_HOST_EXE=... FFX_LAUNCH_EXE=... FFX_REPLAY_BIN=...  # prebuilt binaries
+FFX_REPLAY_SERIAL=1 tools/replays/run-all.sh [--record] <replay>...
+```
+
+Every variable has the old WSL path as its default, so nothing changes
+there. `ffx-harness` on Windows runs `run-game.sh` with `FFX_BASH`, takes the
+Documents folder and `windows_path` from Windows directly (no `wslpath`), and
+its game slots use the same file locks. The 32-bit `dinput8.dll` is built with
+`cargo build --release --target i686-pc-windows-msvc -p ffx-dinput8` (add
+`--no-default-features` for a hook without the Unicorn overlay runner, which
+is enough for `original` recordings) and `ffx-launch.exe` and `ffx-rust.exe`
+with the plain x86_64 MSVC target, so the paths above point into
+`target/<triple>/release` or `target/release`. A game started from a script
+opens its window on whatever desktop the script runs on: start the whole
+script on a hidden desktop (`CreateDesktopW`, never switched to) when no
+window may show.
+
+## Battle kit
+
+Opt-in commands that wait on the game's own state and drive a battle, so a
+sweep gets into a fight, wins it and comes back to the field without a
+person. They are in `crates/ffx-host/src/battlekit.rs`, as harness
+commands (the TCP harness) and as lines of an in-process `--replay`
+script. Nothing runs unless a command asks: a player's run never reads or
+presses anything for them. They write no game memory; the only output is
+the pad (`clock.buttons`, the PS2 mask `Input_KeyHeld` answers from).
+
+| Command | Does |
+|---|---|
+| `waitstate <cond> [frames]` | until the condition holds, at most `frames` updates (default 3000) |
+| `autobattle [turns=N] [start=F] [frames=F] [cmds=...]` | fights the battle (see below); one summary line |
+| `encounter [frames=F] [seg=N]` | walks back and forth on the field until a random battle starts (default 6000 updates, a direction change every 90) |
+| `loadsave <slot or path> [frames]`, `devsave <n> [frames]` | replay only: Start taps through the title, then the harness's load |
+| `battle <field> <group> <formation>` | replay only: the request `screens::start_battle` writes (memory poke, no walking) |
+
+`loadsave`/`devsave` in a replay differ from the harness's command of the
+same name in what comes before the load: the TCP harness is driven by a
+client that taps through the title itself (Start every 24 updates, 3 held;
+30 updates of the title proper before the load), while a replay has no
+client, so the script's step does the taps (`TAP_EVERY`, `TITLE_SETTLE`,
+as the Rust client) and retries the load while the game answers "no save
+data manager" or "no event runs". The load itself is `harness::load_save`.
+
+Conditions: `battle`, `no-battle`, `battle-ended`, `win`, `escape`,
+`gameover` (a battle was seen and phase 0 is back, with that end),
+`map=<n>` (decimal or `0x`), `menu`, `no-menu`, `movie`, `no-movie`,
+`window` (a character's command window is open) and `field` (the player
+has control and nothing is on top: no battle, no menu, no movie, no jump
+pending).
+
+State read at each boundary (addresses in `symbols/ffx.sym`): the battle
+phase `g_BtlStatus` `0x0112a8e0` (1 the battle proper, 2 and
+`0x17..=0x21` the end, 0 none), the end kind `g_BtlEndKind`
+`0x0112a8e3` (1 game over, 2 and 4 win, 3 and 5 escape; `g_BtlEndForced`
+`0x0112c9f1` from `0x17` until the kind is known at `0x1d`), the map
+`g_SaveData +0` `0x0112ca90`, control work 0 bit 1 `0x01325ba0`, the
+jump request `0x0133084c`, the menu mask `g_TkMenuMainActiveMask`
+`0x018408ec`, the movie player `g_FMVPlayerManager` `0x00cded3c` `+0x6d0`,
+and the command window: `g_BtlWindowOpen` `0x023cc08c`, `g_BtlActionDepth`
+`0x023cc092` and the window records `0x0133c950` (`0xf0` bytes a level;
+kind `+2`, ids pointer `+0x20`, cursor `+0x42`, count `+0x44`).
+
+### autobattle
+
+Reads the command window, not timing. At each of the party's turns it
+waits until the window has stood still for 8 updates, then moves the cursor
+with the d-pad and presses Circle, one press (4 updates held, 10 of gap)
+at a time. By default it chooses Attack (`0x3000`, found by its name) on the first target,
+where the cursor starts. `cmds=` gives a command per turn (commas or
+semicolons), then Attack once the list is used:
+
+- a name, matched against the game's own names for the commands
+  (`g_KernelCommand` `0x0112a92c`, command.bin, read as the menu does:
+  exact, then prefix, then contained, case-insensitive; `_` is a space):
+  `Bribe`, `Summon`, `Overdrive`;
+- a level per `:` or a trailing row number, 1-based: `Summon 2` is
+  Summon, then the second entry of its list;
+- a raw id (`0x3000` is Attack, `0x3001` Item) or a row (`3`) for anything a name does not reach.
+
+A command the window does not offer (no such name, or a Circle that does
+nothing three times: no MP, a disabled entry) is given up for that turn:
+it backs out with Cross and attacks. The summary counts these as
+`fallbacks` and names the misses. After the end it taps Circle through the
+text and the results until the field has control again for 3 updates (a
+game over ends at the battle's end: there is no field). It gives up after
+`turns=` turns (default 40, `result=giveup`), `frames=` updates in all
+(default 30000) or `start=` updates without a battle (default 1800;
+both `result=timeout`).
+
+Only the top level is walked up and down. Inside a sub-menu a one-entry
+move tries Left or Right first (the lists have two columns) and Down once
+that leaves the cursor in place. Names exist for the party's commands
+only (`id >> 12 == 3`); items, spells and aeons are chosen by row or id.
+
+### The summary line
+
+One line per `autobattle`, in the log (`FFX_HOST_NOTES` or not) and the
+reply:
+
+```
+battlekit: summary battle=<field>/<group>/<formation> turns=<n> result=<win|escape|gameover|other|giveup|timeout|none> end_kind=<n> frames=<n> presses=<n> fallbacks=<n> misses=<a|b|-> map=<from>><to> field=<yes|no>
+```
+
+`battlekit::parse_summary` reads it back (`key=value`, no spaces in
+values). `tools/battlekit/parse_summary.py` does the same for a sweep
+runner: `python -I tools/battlekit/parse_summary.py LOG...` prints one
+JSON object per log.
+
+### Reaching a random battle
+
+`encounter` holds Left, Right, Up and Down for 45 updates each, in that
+order, while the player has control (it lets go in a message or a fade),
+and ends on the first update with a battle phase or a request. It writes
+no memory: the game's own step counter and `MsBattleEncountExe` start the
+battle, as for a player. It ends with `err no battle in N updates` and the
+steps taken where the map has none or the counter is not due (a save on a
+map without random encounters; raise `frames=`).
+
+The original has a route that needs no walking: `screens::start_battle`
+(the Rust client's `battle <field> <group> <formation>`) writes the battle
+request and starts it. That is a memory poke, so it does not exercise the
+encounter table; use it only to test a specific group.
+
+### In-process replay
+
+`tools/replays/battlekit-field-battle.txt` is the proof: load a save,
+wait for the field, walk to a battle, win it, wait for the field. Run
+through `tools/battlekit/run.py`, which copies the save, starts a hidden
+or headless run with `FFX_RUST_AUDIO_OUT=0` and prints the summary and the
+settings file it used. The run's `GameSetting.ini` is always
+`tools/sandbox/GameSetting.ini` (comment lines dropped), never the
+player's: the key bindings decide which pad bit confirms (Circle confirms,
+Cross cancels, as in every battle replay).
+
+The proof replay starts its battle with `battle 10 0 8` (a memory poke, so
+it does not exercise the encounter table). `tools/replays/battlekit-encounter.txt`
+uses `encounter` instead.
+
+`encounter` fails with `left map A (for B)` when the walk crosses into
+another map (a jump request or a new map number) before a battle: a battle
+there is the next map's event, not an encounter of this one. On the
+save slot 1 tried here (map 389) the walk reaches map 367 after about 1260
+updates and starts its scripted fight (battle 86/0/0, the boss at 1000 HP);
+Attack works in it (`TOCheckBtlCommandUse`'s inputs for both characters:
+HP above 0, `+0xdd4` 1, `+0xdcd` and `+0x6d8` 0, Attack's command bit
+clear, extra MP `0x0133f106` 0), but one Attack a turn takes it down by
+about 17 HP, so `autobattle` times out. Start `encounter` from a save
+whose walk stays on a map with random encounters.
+
+The kit logs each command window with its character's
+`TOCheckBtlCommandUse` inputs and the HP of every actor in the battle
+(`battlekit: window ...`, and `battlekit: stuck ...` when Circle does
+nothing), so a command the game refuses shows which check refused it.
+
+The earlier failure (`TOCheckBtlCommandUse(3, 0x3000)` negative after
+`encounter`) is the game's own: slot 29 (map 18, Mi'ihen Highroad) walks into
+Kimahri's Lancet lesson (battle 10/0/8), whose script turns his basic
+commands off with `MsSetCommandUse` (actor `+0x690` word 0 = `0x3f`:
+Attack, Item and the next four), so the original refuses Attack too.
+`autobattle`'s default choice skips a command whose `+0x690` bit is set and
+any entry Circle did nothing on this turn, and takes the first entry left
+(Special, then Lancet). Proof: `tools/battlekit/run.py --save 29 --replay
+tools/replays/battlekit-encounter.txt` walks into the battle at update 2146
+and wins it in 4 turns, back on the field.
+
+## Minigame coverage
+
+Status of the minigame replays (lane `minigames`, 2026-12-03). Both
+replays below were recorded twice against the original in the lane's own
+run folders; ffx-rust matched both. They are on the extra list
+(`run-all.sh --extra`), but nobody has recorded them into the shared
+extra shot set yet: `run-all.sh --extra --record minigame-lightning
+sphere-grid-save88` does that once per machine, and until then the
+extra run prints "not recorded" for them. `sphere-grid-save88` is on the
+list only where `FFX_SAVES_FROM` holds `FINAL FANTASY X/ffx_005` (a copy
+of the player's save 88, never committed); `minigame-lightning` needs
+only developer save 51.
+
+- `tools/replays/minigame-lightning.txt`: lightning dodging on the Thunder
+  Plains from developer save 51 (`kami0000`). After a short walk the party
+  stands still; `g_SaveData + 0x3fc` (`0x0112ce8c`, u16) steps when a bolt
+  comes down, and Circle on the next frame dodges it (`+0x3fe` counts the
+  dodge some frames later). The script waits for bolts 6, 8, 10 and 12
+  and presses Circle there: four dodges (`+0x3fe` 1 to 5), no encounter
+  (`0x0112a8e0` stays 0). Two findings from probe runs, the same in the
+  original and in ffx-rust: Circle 6 to 40 frames before the step, or
+  tapped every 6 frames, dodges nothing; Circle at the bolt right after a
+  dodged one stopped the bolts (no step for 900 frames; cause not
+  traced), and after bolt 13 none came for 900 frames either. The
+  replay is deliberately limited to bolts 6 to 12 because of that
+  unexplained stop. Result: trace events the same (6 ranges, original,
+  second original and ffx-rust), 4 of 4 shots 0 pixels apart. The
+  comparison reads the sequence of distinct values in each traced range,
+  so it would not show a small drift in when a bolt comes down.
+- `tools/replays/sphere-grid-save88.txt`: the Sphere Grid menu (not a
+  minigame) on save slot 5 holding a byte-for-byte copy of the player's
+  save 88 (`FFX_SAVES_FROM` must hold it as `ffx_005`; "Sandbox
+  settings"). The Power Sphere press on Rikku's grid is refused, the item
+  counts stay, Move to the Strength node changes the party record (S.Lv 2
+  to 1). The original refuses the Power Sphere the same way: trace events
+  the same (6 ranges), 10 of 10 shots 0 pixels apart between the two
+  originals and ffx-rust. The refusal is the game's (no node beside
+  Rikku's active ones can take a Power Sphere), not a port bug. Loading
+  slot 88 directly (`load direct 88`) did not boot the original in three
+  earlier tries; the cause was not established.
+- GAP blitzball: devsave 24 (map 72, story 427, pre-match cutscene) and
+  devsave 28 (map 72, story 518, locker room) reach the building, not the
+  match; one original survey stayed in the locker room through 48 Circle
+  presses. No replay.
+- GAP Remiem race: developer save 84 starts in Remiem Temple (map 290,
+  scenario 2400) beside the blue orb, on foot; in two Rust probes Circle
+  beside the orb changed nothing on the shots. No replay.
+- GAP chocobo training: developer saves 82 and 85 start at the Calm Lands
+  agency (map 223, entrance 4, scenario 2400); the trainer was not
+  reached. Developer save 80 is Macalania Woods (map 183, `mcfr1100`);
+  whether the butterfly hunt is open there was not checked. Save 81 is
+  map 329 (scenario 2385). Monster Arena
+  (devsave 83, map 307) and cactuar (63, 64): not run.
+
+The Windows-native paths in `ffx-harness` (`launcher_command`,
+`windows_path`, the Documents folder) are covered by unit tests only
+(`cargo test -p ffx-harness --lib`); no original-game run went through them
+in this lane's last round, only the Rust side of the replay above.
+
 ## Tests
 
 `crates/ffx-harness` launches the game (`Game::launch`, background mode)
@@ -2685,3 +3095,52 @@ none.
 
 Screens are recognised by mean colours of fixed rectangles; a failing
 check saves its screenshot to `~/ffx-work/harness/`.
+
+### Save slot 5 stand-in (2026-12-02)
+
+The replays that start from "save slot 5" (story 1470, Thunder Plains travel
+agency) cannot find the developers' file. A user save on the same map works
+for the position-independent ones: a copy of a save whose game block starts at
+map 263 (`0x107`) with the last save sphere at map 263, entrance 2. The copy
+is byte-identical for the original and the port (never committed). To install it: make a folder with the
+sandbox's layout, `<dir>/FINAL FANTASY X/ffx_000`, `ffx_001`, ... (the
+user's saves folder, copied), put the stand-in at `<dir>/FINAL FANTASY X/ffx_005`
+(save slot 5, which the replays' `load direct 5` reads) and set
+`FFX_SAVES_FROM=<dir>` (a WSL path; Git Bash on Windows takes its own form,
+docs/harness.md "Replays on Windows"). The harness copies from there into
+each test game's sandbox, so the original and the port read the same bytes
+and the user's real saves are never touched.
+`tools/save-patch.py SRC DST --set BLOCKOFF=HEXBYTES` makes a PC-format variant
+(0x6900 bytes) and recomputes both CRCs (TkCRC, CRC-16 poly 0x1021, init
+0xffff, over 0x64b8 bytes from file `+0x40` with the word at `+0x64f4`
+zeroed; stored as a u16 at header `+0x1a` and at `+0x64f4`);
+`save-patch.py --self-check` and the unit test
+`the_crc_matches_save_patch_py` (`ffx-harness`, `saves.rs`) pin the script's
+CRC to the harness's on one synthetic buffer.
+With such a stand-in the story is 1315, not 1470, and the leader differs. The
+Ifrit summon's magic ID reads `0x130` (the port loads `magic_0304.dll`)
+where the developers' save reads `0x254` (`magic_0596`); the reason is not
+established, and `battle-ifrit-s5.txt` waits for the value the original
+gives (shots 2 to 4 show the Ifrit list entry and Ifrit's name plate, and
+two original runs and the port agree on it). Results on the stand-in
+(two runs of the original, one of the port): `battle-ifrit-s5` shots
+2 to 4 and `settings-shadow` shots 1 to 4 are 0 px apart between all runs; shot 1
+of `battle-ifrit-s5` differs by 220 px between the two original runs (rain)
+and 0 px between the first original and the port; the traces
+(`replay-compare.py --also`) have the same events.
+`event-agency` and `menu-shop` need the developers' spawn and
+leader and stay unrun on a stand-in.
+
+`battle-overdrive-s5.txt` and `draw-fx-overdrive-s5.txt` are the stand-in's
+versions of `battle-overdrive.txt` and `draw-fx-overdrive.txt`: Valefor's entry
+reads magic ID `0x94` there (the developers' save: `0x253`), the effects'
+exact-frame end timings (282 and 258 frames, which belong to the developers'
+effect files) are replaced by a wait for the ID to read `-1`, and Energy
+Blast's ID is not waited for. Two original runs and one run of the port (rc6)
+agree: 14 trace ranges with the same events, shots 1 to 9 0 px apart (shot 1:
+6 px at 1 level). These replays are save-specific: they read the stand-in's ids and need the stand-in at
+slot 5 (each says so in its first line). `event-agency`, `menu-shop`, `saves-read` and
+`saves-write` were not run on the stand-in, so their parity is open. `event-agency` and `menu-shop` stay unrun on the stand-in: from
+its spawn (map `0x107`, entrance 2) Tidus reaches the corridor door but the
+door's event never gives control back (`0x01325ba0` bit 1 stays clear for 1,500
+frames), so the walk to the plains and the counter cannot be scripted from it.

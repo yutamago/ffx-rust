@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +47,15 @@ use crate::log::Arg;
 pub use ruffle_core::events::MouseButton;
 /// Ruffle's external value, for users of [`CallOut`] (`ffx-host`).
 pub use ruffle_core::external::Value as RuffleValue;
+
+/// Microseconds spent in `Player::render` and in the read-back of the
+/// image by [`Stage::capture_premultiplied`] since the process began (the
+/// host's profile reads them as tallies).
+pub static RENDER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static CAPTURE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The part of [`CAPTURE_US`] spent copying the mapped rows into the
+/// image's own bytes (the rest is the wait for the GPU and the map).
+pub static COPY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The GPU device every stage shares.
 pub struct Gpu {
@@ -75,6 +85,45 @@ impl Gpu {
         Ok(Self {
             descriptors: Arc::new(Descriptors::new(instance, adapter, device, queue)),
         })
+    }
+}
+
+impl Gpu {
+    /// The device's live resources and its memory, on one line (a
+    /// diagnostic of the stage thread: textures, views, buffers and bind
+    /// groups wgpu holds, and the allocator's used and reserved bytes).
+    #[must_use]
+    pub fn report(&self) -> String {
+        let d = &self.descriptors;
+        let mut s = String::new();
+        if let Some(r) = d.wgpu_instance.generate_report() {
+            let h = &r.hub;
+            let _ = write!(
+                s,
+                "textures {} views {} buffers {} bind_groups {} samplers {} pipelines {} | ",
+                h.textures.num_allocated,
+                h.texture_views.num_allocated,
+                h.buffers.num_allocated,
+                h.bind_groups.num_allocated,
+                h.samplers.num_allocated,
+                h.render_pipelines.num_allocated,
+            );
+        }
+        if let Some(a) = d.device.generate_allocator_report() {
+            let _ = write!(
+                s,
+                "used {} MB reserved {} MB in {} blocks",
+                a.total_allocated_bytes >> 20,
+                a.total_reserved_bytes >> 20,
+                a.blocks.len(),
+            );
+            let mut big: Vec<_> = a.allocations.iter().collect();
+            big.sort_by_key(|x| std::cmp::Reverse(x.size));
+            for x in big.iter().take(6) {
+                let _ = write!(s, " [{} MB {}]", x.size >> 20, x.name);
+            }
+        }
+        s
     }
 }
 
@@ -277,6 +326,105 @@ impl Render {
             ss: 0,
         }
     }
+
+    /// [`Render::gdraw`] for a movie of vector shapes only (every top-level
+    /// tag one of [`SHAPE_ONLY_TAGS`]: so no bitmap, text, font, video or
+    /// binary data): drawn with 8 samples. `GDraw`
+    /// has no MSAA, but it feathers every shape's edge over one pixel
+    /// (docs/formats/pc-ui.md "How Iggy draws"), which is smooth where one
+    /// sample is a staircase: the autosave chocobo (`chocobo.swf`, 11
+    /// gradient-filled shapes) is 3.06 levels off the original per pixel
+    /// with one sample and 1.99 with 8, the pixels off by more than 24
+    /// levels 307 against 184 (docs/formats/pc-ui.md "Vector movies").
+    /// Movies with bitmaps (the menus' glyphs) keep one sample: there it
+    /// measured better than 4 (WP12); text is left as it was, not
+    /// measured. `data` is the `.swf` as the game reads it; one that does
+    /// not parse draws as [`Render::gdraw`].
+    #[must_use]
+    pub fn gdraw_for(data: &[u8]) -> Self {
+        if swf::decompress_swf(data).is_ok_and(|s| shapes_only(&s.data)) {
+            Self {
+                quality: Some("8x8".to_owned()),
+                ss: 0,
+            }
+        } else {
+            Self::gdraw()
+        }
+    }
+}
+
+/// The tags a movie of shapes only may hold: the shape and morph shape
+/// definitions (`DefineShape` 2, 22, 32, 83, `DefineMorphShape` 46, 84),
+/// sprites (39) with their scaling grids (78), the control tags (`End` 0,
+/// `ShowFrame` 1, `PlaceObject` 4, 26, 70, `RemoveObject` 5, 28,
+/// `SetBackgroundColor` 9, `FrameLabel` 43, `Protect` 24, the scene and
+/// frame labels 86) and the ones that draw nothing (`DoAction` 12,
+/// `DoInitAction` 59, `DoABC` 82, `ExportAssets` 56, `SymbolClass` 76,
+/// `FileAttributes` 69, `Metadata` 77). Any other tag, known or not, counts
+/// as raster content (bitmaps 6, 20, 21, 35, 36, 90 and `JPEGTables` 8, text
+/// 11, 33, 37, fonts 10, 48, 75, 91, video 60 and binary data 87 among
+/// them), so a movie with one draws as [`Render::gdraw`].
+const SHAPE_ONLY_TAGS: [u16; 26] = [
+    0, 1, 2, 4, 5, 9, 12, 22, 24, 26, 28, 32, 39, 43, 46, 56, 59, 69, 70, 76, 77, 78, 82, 83, 84,
+    86,
+];
+
+/// The codes of a decompressed tag stream's top-level tags up to the `End`
+/// tag (not included), and whether it was read to the `End` tag (false: a
+/// cut tag header or body, or no `End` tag). Sprites hold no definitions,
+/// so their bodies are skipped.
+fn top_level_tags(data: &[u8]) -> (Vec<u16>, bool) {
+    let mut codes = Vec::new();
+    let mut at = 0usize;
+    while let Some(head) = data.get(at..at + 2) {
+        let head = u16::from_le_bytes([head[0], head[1]]);
+        at += 2;
+        let code = head >> 6;
+        let mut len = usize::from(head & 0x3f);
+        if len == 0x3f {
+            let Some(l) = data.get(at..at + 4) else {
+                return (codes, false);
+            };
+            len = u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize;
+            at += 4;
+        }
+        if code == 0 {
+            return (codes, true);
+        }
+        at = at.saturating_add(len);
+        if at > data.len() {
+            return (codes, false);
+        }
+        codes.push(code);
+    }
+    (codes, false)
+}
+
+/// Whether a decompressed tag stream is shapes only: read to its `End` tag
+/// with every top-level tag in [`SHAPE_ONLY_TAGS`]. A tag stream that ends
+/// early is not shapes only. Correctness for the game's own movies is
+/// pinned by the test `of_the_games_movies_only_the_chocobo_is_shapes_only`
+/// (the 19 movies of `FFX_Data.vbf`), not by the tag list alone.
+fn shapes_only(data: &[u8]) -> bool {
+    let (codes, whole) = top_level_tags(data);
+    whole && codes.iter().all(|c| SHAPE_ONLY_TAGS.contains(c))
+}
+
+/// What a movie holds, for `swf-dump`: the counts of its top-level bitmap
+/// (6, 20, 21, 35, 36, 90), text (11, 33, 37) and font (10, 48, 75, 91)
+/// tags, and whether [`Render::gdraw_for`] draws it as shapes only. `None`
+/// if `data` is no movie.
+#[must_use]
+pub fn movie_census(data: &[u8]) -> Option<(usize, usize, usize, bool)> {
+    let s = swf::decompress_swf(data).ok()?;
+    let (codes, _) = top_level_tags(&s.data);
+    let n = |set: &[u16]| codes.iter().filter(|c| set.contains(c)).count();
+    Some((
+        n(&[6, 20, 21, 35, 36, 90]),
+        n(&[11, 33, 37]),
+        n(&[10, 48, 75, 91]),
+        shapes_only(&s.data),
+    ))
 }
 
 /// One movie in a Ruffle player.
@@ -356,6 +504,12 @@ impl Stage {
             Ok(p) => p,
             Err(e) => e.into_inner(),
         }
+    }
+
+    /// The display size now.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     /// `IggyPlayerSetDisplaySize`.
@@ -441,11 +595,31 @@ impl Stage {
     /// # Errors
     /// The renderer gave no image, or the stage is supersampled.
     pub fn capture_premultiplied(&mut self) -> Result<(u32, u32, Vec<u8>)> {
+        self.capture_premultiplied_into(Vec::new())
+    }
+
+    /// [`Stage::capture_premultiplied`] into `spare`'s allocation (emptied
+    /// first): a 4K image is 33 MB, and a new vector of that size is 8,000
+    /// fresh pages the OS zeroes on first touch, 3 ms of the 4 a frame's
+    /// copy took (`examples/stage-bench.rs`); the caller passes the
+    /// previous image's bytes back.
+    ///
+    /// # Errors
+    /// The renderer gave no image, or the stage is supersampled.
+    pub fn capture_premultiplied_into(
+        &mut self,
+        mut spare: Vec<u8>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
         if self.ss > 1 {
             return Err(anyhow!("a supersampled stage has no premultiplied image"));
         }
         let mut p = self.lock();
+        let t = std::time::Instant::now();
         p.render();
+        RENDER_US.fetch_add(
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let renderer =
             <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(p.renderer_mut())
                 .ok_or_else(|| anyhow!("not the wgpu texture renderer"))?;
@@ -454,14 +628,31 @@ impl Stage {
         let (w, h) = (target.size.width, target.size.height);
         let info = target.buffer.as_ref().ok_or_else(|| anyhow!("no frame"))?;
         let (buffer, dims) = info.buffer.inner();
+        let t = std::time::Instant::now();
         let rows =
             ruffle_render_wgpu::utils::capture_image(&device, buffer, dims, None, |rgba, _| {
-                let mut out = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
-                for row in rgba.chunks(dims.padded_bytes_per_row as usize) {
-                    out.extend_from_slice(&row[..dims.unpadded_bytes_per_row.min(row.len())]);
+                let t = std::time::Instant::now();
+                spare.clear();
+                let mut out = spare;
+                out.reserve(dims.height * dims.unpadded_bytes_per_row);
+                if dims.padded_bytes_per_row as usize == dims.unpadded_bytes_per_row {
+                    // no row padding (a width of a multiple of 64): one copy
+                    out.extend_from_slice(rgba);
+                } else {
+                    for row in rgba.chunks(dims.padded_bytes_per_row as usize) {
+                        out.extend_from_slice(&row[..dims.unpadded_bytes_per_row.min(row.len())]);
+                    }
                 }
+                COPY_US.fetch_add(
+                    u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 out
             });
+        CAPTURE_US.fetch_add(
+            u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok((w, h, rows))
     }
 
@@ -488,7 +679,7 @@ impl Stage {
 
 #[cfg(test)]
 mod tests {
-    use super::find_font_tag;
+    use super::{find_font_tag, shapes_only};
 
     /// A tag header: short form below 63 bytes, else the long form.
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -530,5 +721,85 @@ mod tests {
         cut.truncate(4);
         assert_eq!(find_font_tag(&cut), None);
         assert_eq!(find_font_tag(&tag(1, &[])), None);
+    }
+
+    #[test]
+    fn a_movie_of_shapes_is_told_from_one_with_bitmaps_text_or_fonts() {
+        let shapes = [tag(69, &[1, 0, 0, 0]), tag(2, &[0; 40]), tag(39, &[0; 70])].concat();
+        let end = tag(0, &[]);
+        assert!(shapes_only(&[shapes.clone(), end.clone()].concat()));
+        // cut short (no End tag, a cut body or header): not told to be shapes
+        assert!(!shapes_only(&shapes));
+        let cut = [shapes.clone(), tag(2, &[0; 40])].concat();
+        assert!(!shapes_only(&cut[..cut.len() - 5]));
+        assert!(!shapes_only(&[shapes.clone(), vec![0x3f, 0x00]].concat()));
+        // bitmaps, JPEG tables, text, fonts, video, binary data and a tag
+        // nobody listed are raster content
+        for code in [
+            6, 8, 10, 11, 20, 21, 33, 35, 36, 37, 48, 60, 75, 87, 90, 91, 200,
+        ] {
+            let big = vec![1u8; 300];
+            let data = [shapes.clone(), tag(code, &big), end.clone()].concat();
+            assert!(!shapes_only(&data), "tag {code}");
+        }
+        // a definition after the End tag is not read
+        assert!(shapes_only(&[end, tag(20, &[0; 8])].concat()));
+    }
+
+    /// An uncompressed movie (`FWS`, version 9) around `tags`.
+    fn movie(tags: &[u8]) -> Vec<u8> {
+        let mut body = vec![0u8, 0, 0, 1, 0]; // empty RECT, 0 fps, 1 frame
+        body.extend_from_slice(tags);
+        let mut m = b"FWS	".to_vec();
+        m.extend_from_slice(&u32::try_from(body.len() + 8).unwrap().to_le_bytes());
+        m.extend_from_slice(&body);
+        m
+    }
+
+    #[test]
+    fn gdraw_for_picks_8_samples_for_shapes_and_one_for_the_rest() {
+        let end = tag(0, &[]);
+        let shapes = movie(&[tag(2, &[0; 20]), tag(1, &[]), end.clone()].concat());
+        let bitmap = movie(&[tag(2, &[0; 20]), tag(20, &[0; 20]), tag(1, &[]), end].concat());
+        assert_eq!(
+            super::Render::gdraw_for(&shapes).quality.as_deref(),
+            Some("8x8")
+        );
+        assert_eq!(
+            super::Render::gdraw_for(&bitmap).quality.as_deref(),
+            Some("low")
+        );
+        // not a movie at all: as before
+        assert_eq!(
+            super::Render::gdraw_for(b"junk").quality.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            super::Render::gdraw_for(&[]).quality.as_deref(),
+            Some("low")
+        );
+    }
+
+    /// The game's 19 movies: only the autosave chocobo is shapes only
+    /// (`FFX_GAME_DIR`; skipped without it).
+    #[test]
+    fn of_the_games_movies_only_the_chocobo_is_shapes_only() {
+        let Some(dir) = std::env::var_os("FFX_GAME_DIR") else {
+            eprintln!("skipped: FFX_GAME_DIR is not set");
+            return;
+        };
+        let vbf = std::path::Path::new(&dir).join("data/FFX_Data.vbf");
+        let movies = match crate::flash_movies(&vbf) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("skipped: {}: {e:#}", vbf.display());
+                return;
+            }
+        };
+        assert_eq!(movies.len(), 19);
+        for (name, data) in &movies {
+            let eight = super::Render::gdraw_for(data).quality.as_deref() == Some("8x8");
+            assert_eq!(eight, name == "chocobo.swf", "{name}");
+        }
     }
 }

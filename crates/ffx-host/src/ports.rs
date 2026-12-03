@@ -109,7 +109,12 @@ pub fn hand() -> Table {
 /// A comma list from the environment, or from the file it names as
 /// `@path` (comma or line separated); `None`: unset or empty.
 pub(crate) fn names(var: &str) -> Option<Vec<String>> {
-    let mut v = std::env::var(var).ok()?;
+    list_of(&std::env::var(var).ok()?)
+}
+
+/// [`names`] of a value already read.
+pub(crate) fn list_of(value: &str) -> Option<Vec<String>> {
+    let mut v = value.to_owned();
     if let Some(path) = v.strip_prefix('@') {
         v = std::fs::read_to_string(path).ok()?.replace('\n', ",");
     }
@@ -172,5 +177,7 @@ pub fn table() -> Table {
     crate::cloth::register(&mut t);
     crate::crt::register(&mut t);
     crate::crt_start::register(&mut t);
+    #[cfg(feature = "hardstop-test")]
+    crate::hardstop::force::register(&mut t);
     t
 }

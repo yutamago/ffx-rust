@@ -18,6 +18,45 @@ pub const LANGUAGES: [(&str, &str); 8] = [
     ("kr", "한국어"),
 ];
 
+/// The voice languages (ffx-rust's `VoiceLanguage=` key,
+/// `docs/voice-language.md`): `follow` plays the voices, sound effects and
+/// movies of the text language, as the original; `jp` the Japanese ones
+/// whatever the text.
+pub const VOICE_LANGUAGES: [(&str, &str); 2] =
+    [("follow", "Same as text"), ("jp", "日本語 (Japanese)")];
+
+/// The key of the voice language.
+pub const VOICE_KEY: &str = "VoiceLanguage";
+
+/// The graphics APIs ffx-rust can draw with: the key written to
+/// `GraphicsBackend=` (`ffx_host::graphics_api`, which reads it) and the
+/// name shown. [`backends`] keeps those this system can run.
+pub const BACKENDS: [(&str, &str); 5] = [
+    ("auto", "Automatic (recommended)"),
+    ("d3d11", "Direct3D 11"),
+    ("dx12", "Direct3D 12"),
+    ("vulkan", "Vulkan"),
+    ("metal", "Metal"),
+];
+
+/// The key of the graphics API.
+pub const BACKEND_KEY: &str = "GraphicsBackend";
+
+/// The graphics APIs this system can run, `auto` first.
+#[must_use]
+pub fn backends() -> Vec<(&'static str, &'static str)> {
+    BACKENDS
+        .iter()
+        .copied()
+        .filter(|(k, _)| match *k {
+            "d3d11" | "dx12" => cfg!(windows),
+            "vulkan" => cfg!(any(windows, target_os = "linux")),
+            "metal" => cfg!(target_os = "macos"),
+            _ => true,
+        })
+        .collect()
+}
+
 /// The screen modes: key and the built-in name (`SettingsLoc.xml` names
 /// them per language).
 pub const SCREEN_MODES: [(&str, &str); 3] = [
@@ -88,31 +127,7 @@ pub fn language_from_langid(id: u16) -> &'static str {
     }
 }
 
-/// The same choice from a POSIX locale name (`fr_FR.UTF-8`, `zh_TW`,
-/// `ja`), for systems without language ids: `zh` of TW, HK and MO (or
-/// `Hant`) `ch`, other `zh` `en`, as the original.
-#[must_use]
-pub fn language_from_locale(locale: &str) -> &'static str {
-    let lower = locale.to_ascii_lowercase();
-    let mut parts = lower.split(|c: char| !c.is_ascii_alphanumeric());
-    let lang = parts.next().unwrap_or("");
-    let rest: Vec<&str> = parts.collect();
-    match lang {
-        "zh" if rest
-            .iter()
-            .any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant")) =>
-        {
-            "ch"
-        }
-        "fr" => "fr",
-        "de" => "de",
-        "it" => "it",
-        "es" => "es",
-        "ja" => "jp",
-        "ko" => "kr",
-        _ => "en",
-    }
-}
+pub use crate::player::language_from_locale;
 
 /// The folder of a language's pictures in `metamenu.vbf`
 /// (`Program.LanguagePath`): `en` → `us`, `es` → `sp`, others as they are.
@@ -147,6 +162,11 @@ pub struct Item {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dialog {
     pub language: usize,
+    /// The voice language: an index into [`VOICE_LANGUAGES`].
+    pub voice: usize,
+    /// The graphics API: an index into [`backends`] (0, automatic, when the
+    /// file's value is missing, unknown or not for this system).
+    pub backend: usize,
     pub resolutions: Vec<String>,
     /// `None` only when no resolution is offered (the original's
     /// `SelectedItem` is null and its OK throws; ours keeps the file's).
@@ -206,6 +226,15 @@ impl Dialog {
             .position(|(k, _)| *k == lang)
             .or_else(|| LANGUAGES.iter().position(|(k, _)| *k == "en"))
             .unwrap_or(0);
+        // an unknown value follows the text
+        let voice = VOICE_LANGUAGES
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(get(VOICE_KEY, "follow").trim()))
+            .unwrap_or(0);
+        let backend = backends()
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(get(BACKEND_KEY, "auto").trim()))
+            .unwrap_or(0);
         let resolutions = offered_resolutions(display);
         let res = get("Resolution", "1280x720");
         // ComboBox.Text on a drop-down list: the item with that text (exact,
@@ -249,6 +278,8 @@ impl Dialog {
             .clamp(0, 100);
         Self {
             language,
+            voice,
+            backend,
             resolutions,
             resolution,
             resolution_fallback: res,
@@ -279,6 +310,16 @@ impl Dialog {
         s.set("Quality", &self.qualities[self.quality].key);
         s.set("Mute", if self.mute { "On" } else { "Off" });
         s.set("MasterVolume", &self.volume.to_string());
+        // ffx-rust's key: written only when the player chose Japanese or the
+        // file has it already, so a default save is the original's bytes
+        if self.voice != 0 || s.get(VOICE_KEY).is_some() {
+            s.set(VOICE_KEY, VOICE_LANGUAGES[self.voice].0);
+        }
+        // the same for the graphics API: automatic adds nothing
+        if self.backend != 0 || s.get(BACKEND_KEY).is_some() {
+            let list = backends();
+            s.set(BACKEND_KEY, list.get(self.backend).map_or("auto", |b| b.0));
+        }
     }
 }
 
@@ -396,6 +437,60 @@ mod tests {
         // no offered resolution at all: the file's stays
         let d = Dialog::new(Some(&f), &|_| None, &[]);
         assert_eq!(d.resolution_text(), "3440x1440");
+    }
+
+    #[test]
+    fn the_voice_language_follows_the_text_unless_chosen() {
+        let d = Dialog::new(None, &|_| None, &all());
+        assert_eq!(VOICE_LANGUAGES[d.voice].0, "follow");
+        let f = Settings::parse(
+            b"Language=en
+VoiceLanguage=JP
+",
+        )
+        .unwrap();
+        let d = Dialog::new(Some(&f), &|_| None, &all());
+        assert_eq!(VOICE_LANGUAGES[d.voice].0, "jp");
+        // an unknown value follows the text
+        let f = Settings::parse(
+            b"VoiceLanguage=klingon
+",
+        )
+        .unwrap();
+        assert_eq!(Dialog::new(Some(&f), &|_| None, &all()).voice, 0);
+    }
+
+    #[test]
+    fn the_voice_key_is_written_only_when_it_matters() {
+        // a default save never adds it (the original launcher's bytes)
+        let mut s = None;
+        Dialog::new(None, &|_| None, &all()).save_into(&mut s);
+        assert!(
+            !String::from_utf8(s.unwrap().to_bytes())
+                .unwrap()
+                .contains("Voice")
+        );
+        // Japanese is written, after the original's six keys
+        let mut s = None;
+        let d = Dialog {
+            voice: 1,
+            ..Dialog::new(None, &|_| None, &all())
+        };
+        d.save_into(&mut s);
+        assert!(
+            s.unwrap()
+                .to_bytes()
+                .ends_with(b"MasterVolume=100\r\nVoiceLanguage=jp\r\n")
+        );
+        // back to following the text rewrites a key the file has
+        let mut s = Settings::parse(b"VoiceLanguage=jp\r\nLanguage=en\r\n");
+        Dialog::new(s.as_ref(), &|_| None, &all()).save_into(&mut s);
+        let d = Dialog {
+            voice: 0,
+            ..Dialog::new(s.as_ref(), &|_| None, &all())
+        };
+        d.save_into(&mut s);
+        assert_eq!(s.unwrap().get("VoiceLanguage"), Some("follow"));
     }
 
     #[test]

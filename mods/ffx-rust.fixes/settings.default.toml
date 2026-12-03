@@ -1,0 +1,56 @@
+# Game fixes. Each one corrects a defect in the original game, and every one is
+# on by default. ffx-rust reads the file at the start of a game: a change made
+# in the F8 window applies from your next game. A newer ffx-rust replaces only
+# settings.default.toml. The player's values are in settings.toml beside the
+# mods' other settings; FFX_FIXES overrides both (docs/fixes.md).
+
+# @label Game fixes
+[fixes]
+# The Farplane's background movie plays.
+# @label Farplane video
+# @restart
+farplane-video = true
+# An action with more than 16 hits no longer writes past the damage results.
+# @label Battle actions over 16 hits
+# @restart
+battle-over-16-hits = true
+# Controller rumble strength is graded instead of wrapping.
+# @label Graded rumble
+# @restart
+rumble-graded = true
+# The window has the right pixel size on a scaled display.
+# @label DPI aware window
+# @restart
+dpi-aware = true
+# The display stays awake during play, as the game asks.
+# @label Keep the display awake
+# @restart
+keep-display-awake = true
+# A save that cannot be written (the file is locked or the disk is full) no longer crashes the game.
+# @label Survive a failed save
+# @restart
+save-write-failure = true
+# A crash or power loss while the game saves no longer destroys the old save.
+# @label Safe save writes
+# @restart
+save-atomic-write = true
+# The controller works in any XInput slot, not only slot 0.
+# @label Controller in any slot
+# @restart
+xinput-slot-order = true
+# A bribe of 16,777,216 gil or more keeps its chance instead of wrapping to a lower one.
+# @label Bribe gil overflow
+# @restart
+bribe-gil-overflow = true
+# Typos in the English text (a Scan entry, a line of dialogue) are corrected.
+# @label English text typos
+# @restart
+english-text-typos = true
+# A new game's random numbers start from more than the 256 seeds the game's clock bytes give, so two new games no longer repeat the same battles and drops.
+# @label Random seed with more variety
+# @restart
+rng-seed-entropy = true
+# Auto-Potion and Auto-Med are not queued for a character the hit knocked out, so the item is not spent on a wearer who cannot use it.
+# @label Auto items skip a KO'd wearer
+# @restart
+auto-item-ko-wearer = true

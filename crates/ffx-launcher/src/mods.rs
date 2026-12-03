@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use ffx_mod_settings::{Group, ModsFile, Value, schema, values, write_changes};
+use ffx_mod_settings::{Group, Kind, ModsFile, Setting, Value, schema, values, write_changes};
 
 /// A setting's place: its table and key.
 pub type Key = (String, String);
@@ -56,7 +56,28 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
             .filter(|p| p.is_dir())
             .collect();
         dirs.sort();
+        // loose game files (ffx_data/, ffx_ps2/ ... directly in a mods
+        // folder) are one mod, as ffx-host's `mods::discover` makes it
+        if dirs.iter().any(|d| is_archive_root(d)) {
+            let mut id = "loose-files".to_string();
+            let mut n = 1;
+            while found.iter().any(|f| f.id == id) {
+                n += 1;
+                id = format!("loose-files-{n}");
+            }
+            found.push(Mod {
+                id,
+                name: "Loose game files".into(),
+                description: format!("Game files in {}, by their archive paths", root.display()),
+                manifest_on: true,
+                groups: Vec::new(),
+                defaults: String::new(),
+            });
+        }
         for dir in dirs {
+            if is_archive_root(&dir) {
+                continue;
+            }
             let folder = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -90,8 +111,20 @@ pub fn discover(roots: &[PathBuf]) -> Vec<Mod> {
     found
 }
 
+/// Whether `dir` is named like the first folder of an archive path in
+/// `FFX_Data.vbf` (ffx-host's `mods::ARCHIVE_ROOTS`).
+fn is_archive_root(dir: &Path) -> bool {
+    dir.is_dir()
+        && dir.file_name().is_some_and(|n| {
+            matches!(
+                n.to_string_lossy().to_ascii_lowercase().as_str(),
+                "ffx_data" | "ffx_ps2" | "metamenu" | "version_config"
+            )
+        })
+}
+
 /// Where ffx-rust finds mods: `mods/` beside the launcher (where ffx-rust
-/// is), then the game folder's.
+/// is), then the game folder's, then its `data/mods` (loose game files).
 #[must_use]
 pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = crate::system::exe_dir()
@@ -103,8 +136,28 @@ pub fn roots(game: Option<&Path>) -> Vec<PathBuf> {
         if !roots.contains(&m) {
             roots.push(m);
         }
+        let loose = g.join("data").join("mods");
+        if !roots.contains(&loose) {
+            roots.push(loose);
+        }
     }
     roots
+}
+
+/// Whether `v` is a value `s` can have: the kind's type, a listed choice, a
+/// number inside its range.
+#[must_use]
+pub fn fits(s: &Setting, v: &Value) -> bool {
+    match (&s.kind, v) {
+        (Kind::Bool, Value::Bool(_)) | (Kind::Text, Value::Str(_)) => true,
+        (Kind::Choice(choices), Value::Str(x)) => choices.iter().any(|(c, _)| c == x),
+        (Kind::Number { range, integer, .. }, v) => v.as_f64().is_some_and(|x| {
+            x.is_finite()
+                && range.is_none_or(|(lo, hi)| (lo..=hi).contains(&x))
+                && (!*integer || x.fract() == 0.0)
+        }),
+        _ => false,
+    }
 }
 
 /// The mods with the player's choices, as edited in the mod window.
@@ -148,15 +201,50 @@ impl State {
                 v
             })
             .collect();
+        // a value the setting cannot have (a typo, an old file) is its
+        // default; the saved copy keeps what the file says, so the next
+        // save writes the default over it
+        let saved_values = values.clone();
+        let values: Vec<BTreeMap<Key, Value>> = mods
+            .iter()
+            .zip(values)
+            .map(|(m, mut v)| {
+                for s in m.groups.iter().flat_map(|g| &g.settings) {
+                    let key = (s.table.clone(), s.key.clone());
+                    if v.get(&key).is_some_and(|x| !fits(s, x)) {
+                        v.insert(key, s.default.clone());
+                    }
+                }
+                v
+            })
+            .collect();
         Self {
             saved_enabled: enabled.clone(),
-            saved_values: values.clone(),
+            saved_values,
             mods,
             enabled,
             values,
             file,
             settings_dir: settings_dir.map(Path::to_path_buf),
         }
+    }
+
+    /// The place of the mod `id` in [`Self::mods`].
+    #[must_use]
+    pub fn index(&self, id: &str) -> Option<usize> {
+        self.mods.iter().position(|m| m.id == id)
+    }
+
+    /// The setting `table.key` of the mod `id`, with the mod's place.
+    #[must_use]
+    pub fn setting(&self, id: &str, table: &str, key: &str) -> Option<(usize, &Setting)> {
+        let i = self.index(id)?;
+        self.mods[i]
+            .groups
+            .iter()
+            .flat_map(|g| &g.settings)
+            .find(|s| s.table == table && s.key == key)
+            .map(|s| (i, s))
     }
 
     /// Whether anything changed since the last save.
@@ -238,8 +326,29 @@ fn settings_file(settings_dir: &Path, id: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::State;
+    use super::{State, discover};
     use ffx_mod_settings::Value;
+
+    #[test]
+    fn loose_game_files_are_one_mod_on_by_default() {
+        let root = std::env::temp_dir().join(format!("ffx-launcher-loose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // ffgriever's external file loader: <game>/data/mods/<archive path>
+        let efl = root.join("data/mods");
+        std::fs::create_dir_all(efl.join("ffx_data/gamedata")).unwrap();
+        std::fs::create_dir_all(efl.join("FFX_PS2/ffx")).unwrap();
+        std::fs::create_dir_all(efl.join("other-mod")).unwrap();
+        let found = discover(std::slice::from_ref(&efl));
+        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
+        // the archive folders are no mods; the loose files are one, on; a
+        // folder of the player's own is off
+        assert_eq!(ids, ["loose-files", "other-mod"]);
+        assert_eq!(
+            found.iter().map(|m| m.manifest_on).collect::<Vec<_>>(),
+            [true, false]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn load_change_save() {

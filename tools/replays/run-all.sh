@@ -91,11 +91,21 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$repo"
 . tools/timing/timing.sh && timing_start run-all.sh "$@"  # ~/ffx-work/timing (docs/workflow.md)
 export FFX_GAME_DIR="${FFX_GAME_DIR:-$HOME/steam-games/FFX-X2-HD}"
+# The replays compare ffx-rust.exe with the original: a game fix
+# (docs/fixes.md) must never show as a difference. The harness and replays
+# start without fixes already; this also keeps an FFX_FIXES left in the shell
+# out. FFX_REPLAY_FIXES=<list> runs them with those fixes on purpose.
+export FFX_FIXES="${FFX_REPLAY_FIXES:-none}"
+py="${FFX_PYTHON:-python3}"  # Git Bash on Windows: its python3 is the Store stub, set FFX_PYTHON=python
 compare_only="${FFX_REPLAY_COMPARE_ONLY:-}"
 if [[ -z "$compare_only" ]]; then
-    temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"
-    temp_win="${temp_win%\\}"
-    win="$temp_win\\ffx-snap"
+    if [[ -n "${FFX_SNAP_DIR:-}" ]]; then
+        win="$FFX_SNAP_DIR"  # a Windows path for the run folders (default %TEMP%\ffx-snap)
+    else
+        temp_win="$(powershell.exe -NoProfile -Command '[IO.Path]::GetTempPath()' | tr -d '\r')"
+        temp_win="${temp_win%\\}"
+        win="$temp_win\\ffx-snap"
+    fi
     lin="$(wslpath "$win")"
 fi
 shots="${FFX_REPLAY_SHOTS:-$HOME/ffx-work/replay-shots-nrt}"  # outlives a WSL restart (/tmp does not)
@@ -138,6 +148,11 @@ if [ -n "$extra" ]; then
     replays+=(iggy-hud iggy-lang-kr iggy-lang-ch)
     # later story points from the developer saves (docs/harness.md, "Coverage replays")
     replays+=(devsave-12-liki devsave-22-luca devsave-51-thunder devsave-73-bevelle devsave-92-gagazet devsave-109-sin)
+    # minigames (docs/harness.md, "Minigame coverage"): lightning dodging from developer
+    # save 51; the Sphere Grid on save slot 5 holding a copy of the player's save 88, which
+    # is on the list only where FFX_SAVES_FROM holds that copy (the save is never committed)
+    replays+=(minigame-lightning)
+    [ -f "${FFX_SAVES_FROM:-/nonexistent}/FINAL FANTASY X/ffx_005" ] && replays+=(sphere-grid-save88)
     eye=(iggy-menus iggy-hud iggy-lang-kr iggy-lang-ch)  # Flash fades follow the wall clock: 21,746 px in one of three original runs
     # Tidus's idle pose in the battle started from inside Luca's cut scene: 1,090 px
     # in one of three original runs (docs/harness.md, devsave-22-luca)
@@ -187,7 +202,7 @@ profile_report() { # tag
         return 0
     fi
     echo "== unicorn profile: ${#files[@]} of ${#replays[@]} replays ($d/unicorn-report.txt)"
-    python3 -I tools/unicorn-report.py "${files[@]}" --brief --top 20 --out "$d/unicorn-report.txt" \
+    "$py" -I tools/unicorn-report.py "${files[@]}" --brief --top 20 --out "$d/unicorn-report.txt" \
         --tsv "$d/unicorn-summed.tsv" | sed 's/^/   /'
 }
 
@@ -224,10 +239,17 @@ elif [[ -n "$host" ]]; then
     [[ "${FFX_NO_BUILD:-}" == 1 ]] || tools/build-host.sh >/dev/null || exit 1
     export FFX_NO_BUILD=1  # run-game.sh installs the build above
 else
-    tools/build-hook.sh >/dev/null || exit 1
+    [[ "${FFX_NO_BUILD:-}" == 1 ]] || tools/build-hook.sh >/dev/null || exit 1
+    export FFX_NO_BUILD=1  # run-game.sh installs the build above (FFX_HOOK_DLL, or target/)
 fi
-[[ -n "$compare_only" ]] || cargo build -q --release -p ffx-harness --example replay || exit 1
-replay="$repo/target/release/examples/replay"
+# The replay player is built on every run (as before). FFX_REPLAY_BIN (already
+# built elsewhere) or FFX_NO_REPLAY_BUILD=1 skips it. FFX_NO_BUILD covers only
+# the host/hook build above, which exports it, so it must not gate this build.
+if [[ -z "$compare_only" && -z "${FFX_REPLAY_BIN:-}" && "${FFX_NO_REPLAY_BUILD:-}" != 1 ]]; then
+    cargo build -q --release -p ffx-harness --example replay || exit 1
+fi
+replay="${FFX_REPLAY_BIN:-${CARGO_TARGET_DIR:-$repo/target}/release/examples/replay}"
+[[ -x "$replay" || ! -x "$replay.exe" ]] || replay="$replay.exe"
 
 # Each replay gets 900 s from its game's start (FFX_REPLAY_TIMEOUT, counted
 # by the replay itself once it holds a game slot); the outer `timeout` only
@@ -240,7 +262,7 @@ replay_timeout="${replay_timeout:-900}"
 run() { # replay, tag, [original]
     local dir="$runs/$2"
     mkdir -p "$dir"
-    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav"} \
+    ${audio:+env FFX_AUDIO_WAV="$dir/$1-$2.wav" FFX_AUDIO_HOLD=1} \
     ${hits:+env FFX_HOOK_HITS="$hits/$1-$2.hits"} \
     ${iggy:+env FFX_IGGY_LOG="$iggy/$1-$2.iggy"} \
         env FFX_REPLAY_TIMEOUT="$replay_timeout" timeout 14400 "$replay" "tools/replays/$1.txt" "$win\\runs\\$id\\$2\\$1-$2.trace" ${3:-} \
@@ -257,6 +279,11 @@ run() { # replay, tag, [original]
         # updates and flips over FFX_HOST_HITCH_MS (100 ms), the longest
         # with where the time went (docs/host.md, "Hitches")
         grep -h '^hitches:' "$dir/$1.ffx-rust.log" 2>/dev/null | tail -1 | sed "s/^/$1: /"
+        if [[ "${FFX_HOST_HOOK_HITS:-}" == 1 && -n "$slot" ]]; then
+            # the ported functions this replay entered (docs/porting.md, "Coverage")
+            cp "${FFX_INSTANCES_DIR:-$HOME/ffx-work/instances}/$slot/ffx-rust.hits.tsv" "$dir/$1.hits.tsv" 2>/dev/null ||
+                echo "$1: no hook-hit counts (ended before the harness's quit?)"
+        fi
         if [[ -n "$profile" && -n "$slot" ]]; then
             cp "${FFX_INSTANCES_DIR:-$HOME/ffx-work/instances}/$slot/ffx-rust.profile.tsv" "$dir/$1.profile.tsv" 2>/dev/null ||
                 echo "$1: no Unicorn profile (ended before the harness's quit?)"
@@ -291,7 +318,7 @@ if [ "${1:-}" = --audio ]; then
     mkdir -p "$audio_dir"
     wavcmp() { # label, a, b
         local res
-        res="$(python3 -I tools/wav-compare.py "$2" "$3" 2>&1)"
+        res="$("$py" -I tools/wav-compare.py "$2" "$3" 2>&1)"
         local rc=$?
         echo "== $1: $(echo "$res" | tail -1)"
         echo "$res" | sed -n '1,/^level/p' | sed 's/^/   /'
@@ -309,6 +336,14 @@ if [ "${1:-}" = --audio ]; then
             fi
             # only two runs that agree become the references
             if wavcmp "$r original against original" "$runs/orig/$r-orig.wav" "$runs/orig2/$r-orig2.wav"; then
+                # the start timing (docs/harness.md, "Where the original's
+                # mixer starts") is not pinned for every replay: say when the
+                # new pair's start sample is not the stored reference's
+                new_start="$(sed -n 's/^mark start .* sample \([0-9]*\) updates \([0-9]*\) .*/\1 \2/p' "$runs/orig/$r-orig.wav.marks")"
+                old_start="$(sed -n 's/^mark start .* sample \([0-9]*\) updates \([0-9]*\) .*/\1 \2/p' "$audio_dir/$r-orig.wav.marks" 2>/dev/null)"
+                echo "   start mark (sample updates): $new_start"
+                [ -n "$old_start" ] && [ "$old_start" != "$new_start" ] &&
+                    echo "   WARNING: the stored reference started at '$old_start'; a Rust run that starts differently will not match this pair"
                 for tag in orig orig2; do
                     cp "$runs/$tag/$r-$tag.wav" "$runs/$tag/$r-$tag.wav.marks" "$audio_dir/"
                 done
@@ -417,14 +452,14 @@ for r in "${replays[@]}"; do
         event-agency) ign=(--sampled 2) ;;
         *) ign=() ;;
     esac
-    cmp=(python3 tools/replay-compare.py "$traces/$r-orig.trace" "$runs/rust/$r-rust.trace" --also "$traces/$r-orig2.trace" "${ign[@]}")
+    cmp=("$py" tools/replay-compare.py "$traces/$r-orig.trace" "$runs/rust/$r-rust.trace" --also "$traces/$r-orig2.trace" "${ign[@]}")
     echo "== $r: $("${cmp[@]}" 2>&1 | tail -1)"
     "${cmp[@]}" >/dev/null 2>&1 || bad=1
 done
 # The Thunder Plains' shots of event-agency (4-6) are compared coarsely, as
 # field-walk's: the rain differs between original runs (about 1,000 pixels
 # outside the masked chocobo icon in some pairs of five, 2026-10-24).
-python3 tools/shot-compare.py "$shots/orig" "$shots/orig2" "$runs/rust" "${only[@]}" \
+"$py" tools/shot-compare.py "$shots/orig" "$shots/orig2" "$runs/rust" "${only[@]}" \
     --coarse field-walk event-agency-4 event-agency-5 event-agency-6 || bad=1
 for r in "${eye[@]}"; do
     [[ " ${replays[*]} " == *" $r "* ]] || continue
@@ -443,8 +478,8 @@ if [ -n "$hits" ]; then
         echo "== session $e: exit $?, $(cat "$hits/session-$e.hits" 2>/dev/null | wc -l) hooks ran"
         grep '^hook log:' "$dir/session.out" | head -6
     done
-    python3 -I tools/hook-hits.py merge "$hits"/*.hits
-    python3 -I tools/hook-hits.py report --only "$hits"/*.hits \
+    "$py" -I tools/hook-hits.py merge "$hits"/*.hits
+    "$py" -I tools/hook-hits.py report --only "$hits"/*.hits \
         --out "${FFX_HITS_REPORT:-$HOME/ffx-work/agents/coverage/hook-hits-report.txt}" | head -24
 fi
 exit $bad

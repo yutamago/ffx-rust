@@ -19,9 +19,10 @@ below before you start, and keep a copy of your saves.
 - FINAL FANTASY X/X-2 HD Remaster, installed through Steam.
 - Windows 10 or 11, 64-bit. Test packages for Linux (x64 and ARM64) and
   macOS (Apple silicon) exist too: see "On Linux and macOS" below.
-- The .NET 10 runtime, for the mods' code (FPS unlock is one). The
-  installer installs it when it's missing; without it the game runs, the
-  code mods don't.
+- The .NET 10 runtime (x64), for the mods' code (FPS unlock is one). It is
+  not in the package: install the ".NET Runtime 10" from Microsoft's .NET
+  download page (dotnet.microsoft.com). Without it the game runs at its own
+  30 frames a second and the code mods don't run.
 - For achievements: Steam running and signed in.
 
 ## Installing
@@ -41,11 +42,39 @@ Play, rebuilt for ffx-rust. It finds the game as ffx-rust does (below) and
 shows the menu's pictures and music from your copy of the game.
 
 1. Click **SETTING**. Choose the language under Text (it sets the
-   subtitles and the menus), and the volume, resolution, screen mode and
+   subtitles and the menus), the voice language (Voice: the same as the
+   text, or Japanese voices, sound effects and movies with your text;
+   `docs/voice-language.md`), and the volume, resolution, screen mode and
    picture quality, then **OK**. The launcher writes them where ffx-rust
    and the normal game read them, in the same format as the normal
    launcher.
-2. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+2. For everything ffx-rust adds, click **More settings...** in SETTING
+   (see "ffx-rust's settings page" below).
+3. Click **FINAL FANTASY X**. ffx-rust starts and the launcher closes.
+
+### ffx-rust's settings page
+
+SETTING, then **More settings...**, opens one page with what ffx-rust
+adds to the normal game's settings. Nothing needs a text editor. **OK**
+or **Apply** saves, **Cancel** drops what you changed, and the game picks
+it all up the next time it starts.
+
+- **Graphics.** The graphics API: Automatic (Direct3D 11 on Windows, as the
+  normal game), Direct3D 12 or Vulkan (see below). The resolution and the
+  window mode, as in SETTING. The frame rate: the game's 30 frames a
+  second, your monitor's rate (the default), a fixed rate, or no limit
+  (this is the FPS unlock mod's setting; it needs the mod on).
+- **Sound.** The voice language, the volume and mute.
+- **Game fixes.** One switch per fix, with its name, what it corrects, and
+  ON or OFF. Every fix is on by default. **Restore the defaults** turns
+  them all on again; the **Use the game fixes** switch turns all of them
+  off, which gives you the original game's behavior.
+- **Mods.** Every mod with its switch and its own settings.
+
+A value that does not make sense (for example a frame rate outside its
+range, typed into a settings file by hand) shows as its default and is
+replaced by that default when you save. Entries the launcher does not
+know stay in your files.
 
 If you never saved a setting, the launcher saves your system's language
 the first time you start the game, so the game doesn't start in Japanese
@@ -93,6 +122,30 @@ Pick one of these (or the launcher, above):
 Double-clicking `ffx-launch.exe` itself starts the original `FFX.exe`,
 not ffx-rust. Use `ffx-rust.exe`, `play-ffx-rust.cmd`, or `--rust` as
 above.
+
+### Direct3D 12 or Vulkan (for testers)
+
+ffx-rust draws with Direct3D 11 on Windows. It can also draw the same
+picture with Direct3D 12 or Vulkan. This is a test option: the project's
+automatic checks pass on both, but nobody has compared the picture on a
+monitor yet. Choose it in the launcher: SETTING, More settings, Graphics
+API. The launcher writes `GraphicsBackend=dx12` or `GraphicsBackend=vulkan`
+into `GameSetting.ini` (`auto`, the default, leaves the key out). Without
+the launcher, add that line yourself, or make a text file `play-dx12.cmd`
+next to `ffx-rust.exe` with these lines and double-click it (write
+`vulkan` in place of `dx12` for Vulkan). The variables win over the file:
+
+```text
+set FFX_HOST_GFX=wgpu
+set FFX_HOST_WGPU_BACKEND=dx12
+start "" "%~dp0ffx-rust.exe"
+```
+
+The game's VSync setting works as before: on, the picture waits for your
+screen; off, it doesn't and may tear. To go back to Direct3D 11, start
+ffx-rust the usual way. If the window stays black or the game stops, send
+`ffx-rust.log` (below, "Reporting a problem") and say which of the two
+you chose.
 
 If ffx-rust finds the game in none of those places, a message says so.
 Then set the environment variable `FFX_GAME_DIR` to the game folder, or
@@ -147,14 +200,14 @@ Mac version):
 ## In a VR headset (Steam Frame and others)
 
 The Linux and Windows packages can play the game in a VR headset through
-OpenXR, with the mod Spira VR (docs/spira-vr.md): you look around with
+OpenXR, with the mod Spira VR (<https://github.com/yutamago/ffx-rust/blob/main/docs/spira-vr.md>): you look around with
 your head and play with a controller, and the menus are on a screen in
 front of you. It is made for Valve's Steam Frame (the Linux ARM64
 package) and works with any OpenXR runtime that has Vulkan (SteamVR,
 Monado).
 
 - **Turning it on.** Spira VR comes with ffx-rust, off. Turn it on in the
-  launcher (SETTING, Mod settings) and start the game with the headset on
+  launcher (SETTING, More settings, Mods) and start the game with the headset on
   and its runtime running (on the Steam Frame, SteamVR). Without a
   headset the game starts on the monitor as usual.
 - **Windows:** with Spira VR on, ffx-rust draws with its portable
@@ -192,6 +245,22 @@ Without Steam, or without `steam_api64.dll`, the game runs anyway, with
 no achievements (if the file is missing, a message says so). ffx-rust
 never resets your achievements or statistics.
 
+## What is on when you start
+
+- **FPS unlock** (a mod, on): the picture is drawn at your monitor's rate
+  while the game's world keeps its 30 steps a second. A frame counter
+  shows in the top right corner. **F8** opens the mod window: turn the
+  counter or the whole mod off there (changes apply at once).
+- **Game fixes** (on): corrections for defects of the original game, listed
+  in `docs/fixes.md` of the project's source. Turn
+  one off in the launcher (SETTING, Mod settings) or in the F8 window; it
+  applies from your next game.
+- **Spira VR** (off): see "In a VR headset".
+- **Settings.** With no `GameSetting.ini` yet, the first start writes your
+  system's language into it, so the game is not in Japanese, and the
+  game fills in the rest as the normal game does: a 1280x720 window,
+  low picture quality, sound on. Change them in the launcher's SETTING.
+
 ## What works and what doesn't yet
 
 ffx-rust is being finished. In the project's tests it plays the game's
@@ -201,15 +270,19 @@ the same pictures and results as the normal game. The PC menus (settings,
 save and load) are drawn by a different player for their animations and
 look very close to the normal game's, but not identical.
 
-Not yet, in this version:
+Not yet, or not checked, in this version:
 
-- **Speed.** Many scenes run far too slowly (a few frames per second),
-  because parts of the game still go through a slow stand-in that is
-  being replaced.
-- **Controls.** The keyboard, the mouse and controllers do not reach the
-  game yet. You can watch it start, but you can't play it. This is the next
-  thing being worked on.
-- **Sound** may crackle or drop out while the game runs slowly.
+- **Speed.** Many scenes may still run too slowly, because parts of the
+  game still go through a slow stand-in that is being replaced. No frame
+  rate has been measured in a typical scene yet.
+- **Controls.** The keyboard, the mouse and controllers are not checked on
+  real hardware. In the project's tests, presses sent to the game's window
+  work; nobody has reported playing with real hardware, and no key press
+  has been checked to change the game's state in a normal start. If a key
+  or button does nothing, say so in your report.
+- **Sound** may crackle or drop out while the game runs slowly. It has
+  been checked muted and by comparing the output with the original's;
+  nobody has listened to a long session.
 - Some thin lines in the PC menus (the volume bars, a pop-up's frame)
   look slightly different.
 - **Full Screen** mode does not change your screen's resolution. The game
@@ -217,9 +290,56 @@ Not yet, in this version:
 - **Closing the window** ends the game straight away, without the usual
   question, and doesn't open the Steam launcher.
 - A game started outside the test tools can stop with an "error" message
-  while loading. This is known and being looked into.
+  while loading. One start on a hidden desktop stayed up for 90 seconds;
+  repeated clean starts have not been checked, so this is not known to be
+  fixed. If it happens, send the log (see "Reporting a problem").
 - Only FINAL FANTASY X. X-2 and Last Mission aren't part of it.
 - Mods for the normal game don't work in ffx-rust.
+
+## When the game stops by itself
+
+Some parts of the original program have no Rust version yet, and a run
+that reaches one cannot go on. The same goes for an internal error of
+ffx-rust (a Rust panic) or a start-up failure. Then ffx-rust does three
+things and ends with exit code 3:
+
+1. It writes a **crash report**, `ffx-rust-crash-<date>-<time>.txt` (UTC),
+   next to `ffx-rust.exe`; if that folder can't be written to, in the game
+   folder, then beside `GameSetting.ini`, then in your temporary folder.
+   It holds the version and commit, the graphics back end and window size,
+   the map id and story progress, the missing function's name and address
+   (or the error, with the panic's place and backtrace), where in the game
+   it was called from, and the last 60 notes of the log (not every console
+   message is one). Folders of your
+   computer and your user and computer names are replaced (`<home>`,
+   `<game>`, `<user>`), so the file is safe to attach to a bug report.
+   The five newest reports stay; older ones are removed.
+2. It shows a **message** that says what happened, whether a save was
+   being written, and where the report is.
+3. It **does not save the game for you.** After an error the game's state
+   may be inconsistent, and saving it could replace a good save.
+
+**Your saves are safe.** With the "Safe save writes" setting (on by
+default), a save or `GameSetting.ini` is written to `<name>.tmp` beside
+it and replaces the old file only when the game finishes the write. A stop
+in the middle of a write leaves the old save whole (and a `.tmp` file,
+which the next save removes). With that setting off, a stop in the middle
+of a write can leave that one save incomplete; the message says so, and
+your other saves are not touched either way. The report lists any write
+that was in progress. One narrow case is the exception: when Windows
+won't let the finished file replace the old one (an antivirus scan or a
+backup tool holds it), ffx-rust retries for about 2 seconds and then
+copies the new data over the old file, and a stop in that copy can leave
+the save incomplete. An internal error (a Rust panic) that leaves the
+whole program gives up the list of writes, and the message then says it
+could not check, instead of calling the saves safe.
+
+A failure of a game thread other than the main one ends that thread only
+and the game may go on; it gets a report too, but no message.
+
+`FFX_CRASH_REPORT_DIR` names another folder for the report. Runs of the
+test harness, `--replay` and runs with command-line arguments for
+development write no report, show no message and exit as before.
 
 ## Reporting a problem
 
@@ -231,6 +351,8 @@ written to, the report goes to your Windows temporary folder (type
 When something goes wrong, report it at
 <https://github.com/yutamago/ffx-rust/issues> with:
 
+- the `ffx-rust-crash-*.txt` report, if the game stopped by itself (see
+  above),
 - `ffx-rust.log` of that run (attach the file),
 - what you were doing and how long into the game it happened,
 - a screenshot of any message.

@@ -31,7 +31,7 @@ namespace Yuta.FfxMods.FpsUnlock;
 ///         exception in a hook switches the mod to pass-through for the rest of the session, logged once.
 ///     </para>
 /// </remarks>
-internal sealed unsafe class FrameHooks {
+internal sealed unsafe partial class FrameHooks {
     // Hooked.
     private const uint UpdateFfx = 0x00822840, UpdateScan = 0x00889a80, MainLoop = 0x00820ae0, FrameSync = 0x00821e80;
     private const uint ControlMain = 0x0082d070, EffectProcess = 0x00787e00, CameraProcess = 0x007be110, CameraSetPlayer = 0x0083f2e0;
@@ -47,6 +47,8 @@ internal sealed unsafe class FrameHooks {
     private const uint UpdateGlobalTime = 0x0042fa00, TextureAnimate = 0x00672000, LightFlash = 0x006ab630, RadialBlur = 0x006c3d40, ChrFogFade = 0x006e3f40;
     // The map's moving objects (ObjectHistory).
     private const uint ObjectTranslation = 0x006426c0, ObjectRotation = 0x006426a0;
+    // Counted for the smooth trace only (FrameHooks.SmoothTrace.cs): what the field code sets per tick without the mod's interpolation.
+    private const uint MorphWeight = 0x006ac900, MaterialUv = 0x006436e0;
     // Called.
     private const uint CanSpeedUp = 0x0081fd30, SetMuteSound = 0x00821c60, IsMapExcluded = 0x006f6fa0, IsMagicExcluded = 0x006f6ff0;
     private const uint BattleStatus = 0x007816f0, SphereGrid = 0x00641060, SegmentBuffer = 0x0063fdb0;
@@ -54,6 +56,7 @@ internal sealed unsafe class FrameHooks {
     private readonly ModContext _log;
     private readonly Func<FrameSettings> _settings;
     private readonly FrameDirector _director = new();
+    private readonly PcMenuInputEdges _pcMenuInputEdges = new();
     private readonly ScaleGuard _guard;
     private readonly CameraHistory _camera = new();
     private readonly EffectRecorder _effects = new();
@@ -153,10 +156,20 @@ internal sealed unsafe class FrameHooks {
     // next update), the map they belong to.
     private readonly HashSet<int> _objectsPlaced = [];
     private readonly List<int> _objectsMoving = [];
+    // What PlaceObjects saw before it placed an object: the meshes' world matrices (words), to put back as they were.
+    private readonly Dictionary<int, ObjectSnap> _objectSnaps = [];
+    private readonly HashSet<nint> _snapSeen = [];
+    private bool _snapShared;
+    private nint[] _snapWorlds = new nint[64];
+    private uint[] _snapWords = new uint[64 * 12];
+    private int _snapMeshes;
     private int _objectMap = -1;
     private bool _placingObjects;
     // A test switch: YUTA_FPS_UNLOCK_TRACE=<file> writes a line per drawn frame (docs/fps-unlock.md, "Testing").
     private StreamWriter? _trace = OpenTrace();
+    // A test switch: YUTA_FPS_UNLOCK_RESTORE=setters forces the game's setters in the restore (the old path), =check does the copy and
+    // the setters from the same placed matrices and compares them; YUTA_FPS_UNLOCK_RESTORE_TRACE=<file> writes every restored object's world words.
+    private readonly RestoreProof? _proof = RestoreProof.FromEnvironment();
 
     public FrameHooks(ModContext log, Func<FrameSettings> settings) {
         _log = log;
@@ -180,6 +193,8 @@ internal sealed unsafe class FrameHooks {
         Hook(ctx.Hook(OtDraw, MainLoop, h_ot_draw), "op_ot_draw");
         Hook(ctx.Hook(MainLoop, h_main_loop), "Sg_MainLoop");
         Hook(ctx.Hook(FrameSync, h_frame_sync), "Sg_FrameSync");
+        Hook(ctx.Hook(0x006ef320, h_pc_menu_input_poll), "SaveData_PollRepeatInput");
+        Hook(ctx.Hook(0x00630cf0, h_pc_menu_input_press), "inputIsPressButton (save/load scope)");
         Hook(ctx.Hook(ControlMain, h_control_main), "Sg_ControlMain");
         Hook(ctx.Hook(EffectProcess, h_effect_process), "MsEffectProcess");
         Hook(ctx.Hook(CameraProcess, h_camera_process), "MsCameraProcess");
@@ -211,6 +226,8 @@ internal sealed unsafe class FrameHooks {
         Hook(ctx.Hook(ChrFogFade, h_chr_fog_fade), "FogEffectManager_updateChrFogFade");
         Hook(ctx.Hook(ObjectTranslation, h_object_translation), "graphicObjectSetTranslation");
         Hook(ctx.Hook(ObjectRotation, h_object_rotation), "graphicObjectSetRotation");
+        Hook(ctx.Hook(MaterialUv, h_material_uv), "graphicSetMaterialUV");
+        if (_smooth is not null) Hook(ctx.Hook(MorphWeight, h_smooth_morph), "MorphManager_setMorphWeight (smooth trace)");
         return ok;
     }
 
@@ -222,6 +239,7 @@ internal sealed unsafe class FrameHooks {
 
     private void Fail(string where, string why) {
         if (Interlocked.Exchange(ref _failed, 1) != 0) return;
+        if (OnGameThread) _pcMenuInputEdges.Reset();
         _log.Error($"{where} failed; the mod passes everything through to the game from now on: {why}");
         Status = $"stopped: {where} failed (see the log)";
         try {
@@ -250,7 +268,16 @@ internal sealed unsafe class FrameHooks {
                 }
                 catch {
                     _objectsPlaced.Clear();
+                    ClearSnaps();
                 }
+            }
+            // The morph manager's slots the mod wrote get their own bits back, and the tracks go.
+            try {
+                ReleaseUv();
+            }
+            catch {
+                _uvSaved.Clear();
+                _uvTracks.Clear();
             }
             call.Next();
             return;
@@ -275,6 +302,7 @@ internal sealed unsafe class FrameHooks {
             catch (Exception ex) {
                 Fail("the camera on a repeated frame", ex);
             }
+            if (_smooth is not null) SmoothFrame();
             _inFrame = false;
             call.Eax = 0;
             return;
@@ -286,23 +314,30 @@ internal sealed unsafe class FrameHooks {
         _worldSeen = false;
         try {
             RestoreObjects();
+            RestoreUv();
         }
         catch (Exception ex) {
             Fail("the map objects (put back)", ex);
         }
+        if (_frame.Kind == FrameKind.Tick) _uvTick++;
+        _uvMulti = _frame.Kind == FrameKind.Tick && _frame.Plan.Ticks > 1;
         _inFrame = true;
+        if (_smoothSide is not null) SmoothTables("start");
         long start = Stopwatch.GetTimestamp();
         try {
             call.Next();
         }
         finally {
             try {
+                if (_smoothSide is not null && !Failed) SmoothTables("end");
                 if (!Failed) PlaceObjects(s);
+                if (!Failed) PlaceUv(s);
             }
             catch (Exception ex) {
                 Fail("the map objects between ticks", ex);
             }
             if (_trace is not null) TraceFrame();
+            if (_smooth is not null) SmoothFrame();
             _inFrame = false;
             if (_frame.Kind != FrameKind.Vanilla) {
                 Ffx.ExecFrames = _execSaved;
@@ -381,6 +416,36 @@ internal sealed unsafe class FrameHooks {
         }
         ApplyMute(_frame.Kind != FrameKind.Vanilla && _frame.Mute);
         Status = _frame.Kind == FrameKind.Vanilla ? "off: the game's own timing" : "running";
+        _pcMenuInputEdges.Observe(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+            s.Enabled && _frame.Kind != FrameKind.Vanilla, _frame.Kind == FrameKind.Repeat,
+            Ffx.U32(0x00ccb170), Ffx.U32(0x00ccb174));
+    }
+
+    private void h_pc_menu_input_poll(ref Call call) {
+        if (!OnGameThread) {
+            call.Next();
+            return;
+        }
+        bool enabled = !Failed && _settings().Enabled;
+        bool scoped = _pcMenuInputEdges.BeginPoll(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0, enabled);
+        try {
+            call.Next();
+        }
+        finally {
+            if (scoped) _pcMenuInputEdges.EndPoll(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+                !Failed && _settings().Enabled);
+        }
+    }
+
+    private void h_pc_menu_input_press(ref Call call) {
+        call.Next();
+        if (!OnGameThread || !_pcMenuInputEdges.InPoll || call.Caller != 0x006ef320 || call.Words < 1) return;
+        // The cdecl wrapper's first stack word is its mask. Preserve the
+        // complete original result unless a saved edge changes false to true.
+        bool native = (call.Eax & 0xff) != 0;
+        bool result = _pcMenuInputEdges.Press(Ffx.U32(0x00ce72e8), Ffx.U32(0x0133c930) != 0,
+            !Failed && _settings().Enabled, call.Arg(0), native);
+        if (!native && result) call.Eax = 1;
     }
 
     /// <summary>Why the time scale stays ×1 now, or null. Calls into the game (<c>Sg_CanSpeedUp</c> and the booster's checks), so only when the scale is not 1.</summary>
@@ -1069,7 +1134,13 @@ internal sealed unsafe class FrameHooks {
     private static bool ListIntact(WorldMatrixLog.Entry e) {
         if (!IsCharacterList(e.List)) return false;
         nint arr = Ffx.Ptr(e.List + 4);
-        return WorldMatrixLog.Intact(e, Ffx.U32(e.List), arr, i => Ffx.Ptr(arr + 4 * i));
+        // WorldMatrixLog.Intact's own checks, read in place (a lambda over arr made a closure and a delegate per list per frame).
+        uint n = Ffx.U32(e.List) & 0x7fffffff;
+        if (arr == 0 || n == 0 || n > 64 || n != e.Count || arr != e.Instances) return false;
+        for (int i = 0; i < n; i++) {
+            if (Ffx.Ptr(arr + 4 * i) == 0) return false;
+        }
+        return true;
     }
 
     private static bool IsCharacterList(nint list) {
@@ -1296,14 +1367,26 @@ internal sealed unsafe class FrameHooks {
     ///     where the mod drew it. A new map forgets everything instead.
     /// </summary>
     private void RestoreObjects() {
+        if (_proof is not { Timing: true } proof) {
+            RestoreObjectsCore();
+            return;
+        }
+        long t = Stopwatch.GetTimestamp();
+        RestoreObjectsCore();
+        proof.AddTime(false, Stopwatch.GetTimestamp() - t, _log);
+    }
+
+    private void RestoreObjectsCore() {
         int map = Ffx.Map;
         if (map != _objectMap) {
             _objectMap = map;
             _objects.Clear();
             _objectsPlaced.Clear();
+            ClearSnaps();
             return;
         }
         if (_objectsPlaced.Count == 0) return;
+        _proof?.NextRestore();
         _placingObjects = true;
         try {
             foreach (int id in _objectsPlaced) {
@@ -1312,12 +1395,18 @@ internal sealed unsafe class FrameHooks {
                     _objects.Forget(id);
                     continue;
                 }
-                WriteObject(id, truth);
+                // The matrices as they were before the place, when the object is still the one that was placed; else the game's setters.
+                if (_proof is not null) {
+                    RestoreProved(id, identity, truth);
+                    continue;
+                }
+                if (!(!_snapShared && _objectSnaps.TryGetValue(id, out ObjectSnap snap) && RestoreSnap(identity, snap, truth))) WriteObject(id, truth);
             }
         }
         finally {
             _placingObjects = false;
             _objectsPlaced.Clear();
+            ClearSnaps();
         }
     }
 
@@ -1326,6 +1415,16 @@ internal sealed unsafe class FrameHooks {
     ///     meshes' matrices): every object that moved in its last two ticks is placed between them at the frame's alpha.
     /// </summary>
     private void PlaceObjects(FrameSettings s) {
+        if (_proof is not { Timing: true } proof) {
+            PlaceObjectsCore(s);
+            return;
+        }
+        long t = Stopwatch.GetTimestamp();
+        PlaceObjectsCore(s);
+        proof.AddTime(true, Stopwatch.GetTimestamp() - t, _log);
+    }
+
+    private void PlaceObjectsCore(FrameSettings s) {
         if (!s.InterpolateObjects) {
             // Switched off: the history starts again when it comes back on (the game's poses stay, for the restore).
             if (_objects.Objects > 0) _objects.ClearSamples();
@@ -1340,6 +1439,9 @@ internal sealed unsafe class FrameHooks {
             foreach (int id in _objectsMoving) {
                 ulong identity = Ffx.ObjectIdentity(id);
                 if (identity == 0 || !_objects.TryAt(id, identity, _frame.Alpha, out ObjectPose pose)) continue;
+                // Before the first place of a frame: what the game's last pose left in the meshes (the restore puts it back by copy).
+                if (_proof?.Mode != RestoreProof.Setters && !_objectsPlaced.Contains(id) && _objects.Truth(id, out ulong truthIdentity, out ObjectPose truth)
+                    && truthIdentity == identity && truth.HasAngles && truth.HasPosition) TakeSnap(id, identity, truth);
                 WriteObject(id, pose);
                 _objectsPlaced.Add(id);
                 Stats.Add(Counter.ObjectsInterpolated);
@@ -1347,6 +1449,126 @@ internal sealed unsafe class FrameHooks {
         }
         finally {
             _placingObjects = false;
+        }
+    }
+
+    private readonly record struct ObjectSnap(ulong Identity, int Count, int Start, ObjectPose Truth);
+
+    private void ClearSnaps() {
+        _objectSnaps.Clear();
+        _snapSeen.Clear();
+        _snapShared = false;
+        _snapMeshes = 0;
+    }
+
+    /// <summary>The mesh count and the world matrix pointer of every mesh of the object (as the setters read them), or false when the list is not sound.</summary>
+    private static bool MeshList(ulong identity, out nint meshes, out int count) {
+        nint list = (nint)(uint)identity;
+        meshes = 0;
+        count = 0;
+        if (list == 0) return false;
+        uint n = Ffx.U32(list);
+        meshes = Ffx.Ptr(list + 8);
+        if (n == 0 || n > 4096 || meshes == 0) return false;
+        count = (int)n;
+        return true;
+    }
+
+    private void TakeSnap(int id, ulong identity, in ObjectPose truth) {
+        if (!MeshList(identity, out nint meshes, out int count)) return;
+        int start = _snapMeshes;
+        if (start + count > _snapWorlds.Length) {
+            int size = Math.Max(_snapWorlds.Length * 2, start + count);
+            Array.Resize(ref _snapWorlds, size);
+            Array.Resize(ref _snapWords, size * 12);
+        }
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            nint world = mesh == 0 ? 0 : Ffx.Ptr(mesh + 4);
+            if (world == 0) return;
+            _snapWorlds[start + i] = world;
+            new ReadOnlySpan<uint>(Ffx.At<uint>(world), 12).CopyTo(_snapWords.AsSpan((start + i) * 12, 12));
+        }
+        // A world matrix that two objects share: the second snapshot would hold the first one's place, so every object goes to the setters this frame.
+        for (int i = 0; i < count; i++) {
+            if (_snapSeen.Contains(_snapWorlds[start + i])) _snapShared = true;
+        }
+        for (int i = 0; i < count; i++) _snapSeen.Add(_snapWorlds[start + i]);
+        _snapMeshes = start + count;
+        _objectSnaps[id] = new ObjectSnap(identity, count, start, truth);
+    }
+
+    /// <summary>Puts the saved matrices back when the object still has the same meshes at the same matrices and the game's pose is the one they were saved under; false leaves everything to the setters.</summary>
+    private bool RestoreSnap(ulong identity, in ObjectSnap snap, in ObjectPose truth) {
+        if (snap.Identity != identity || snap.Truth != truth || !MeshList(identity, out nint meshes, out int count) || count != snap.Count) return false;
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            if (mesh == 0 || Ffx.Ptr(mesh + 4) != _snapWorlds[snap.Start + i]) return false;
+        }
+        for (int i = 0; i < count; i++) {
+            _snapWords.AsSpan((snap.Start + i) * 12, 12).CopyTo(new Span<uint>(Ffx.At<uint>(_snapWorlds[snap.Start + i]), 12));
+        }
+        return true;
+    }
+
+    /// <summary>The test restore (<see cref="RestoreProof"/>): the copy, the setters or both from the same start, then the world words as they are after.</summary>
+    private void RestoreProved(int id, ulong identity, in ObjectPose truth) {
+        RestoreProof proof = _proof!;
+        bool canCopy = !_snapShared && _objectSnaps.TryGetValue(id, out _);
+        _objectSnaps.TryGetValue(id, out ObjectSnap snap);
+        string path;
+        if (proof.Mode == RestoreProof.Setters || !canCopy) {
+            WriteObject(id, truth);
+            path = proof.Mode == RestoreProof.Setters ? "setters" : "fallback";
+        }
+        else if (proof.Mode == RestoreProof.Check) {
+            uint[]? placed = ReadWorlds(identity);
+            if (RestoreSnap(identity, snap, truth)) {
+                uint[]? afterCopy = ReadWorlds(identity);
+                WriteWorlds(identity, placed);
+                WriteObject(id, truth);
+                uint[]? afterSetters = ReadWorlds(identity);
+                proof.Compare(_frame.Kind.ToString(), id, placed, afterCopy, afterSetters, snap.Count);
+                // The game goes on from the copy's matrices, as it does without the check.
+                WriteWorlds(identity, afterCopy);
+                path = "check";
+            }
+            else {
+                WriteObject(id, truth);
+                path = "fallback";
+            }
+        }
+        else if (RestoreSnap(identity, snap, truth)) {
+            path = "copy";
+        }
+        else {
+            WriteObject(id, truth);
+            path = "fallback";
+        }
+        proof.Line(_clock.Elapsed.TotalMilliseconds, _frame.Kind.ToString(), Ffx.Map, id, path, truth, proof.Tracing ? ReadWorlds(identity) : null);
+        proof.Report(_log);
+    }
+
+    /// <summary>All the world matrix words of every mesh of an object, 12 each in mesh order (null when the mesh list is not sound).</summary>
+    private static uint[]? ReadWorlds(ulong identity) {
+        if (!MeshList(identity, out nint meshes, out int count)) return null;
+        uint[] words = new uint[count * 12];
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            nint world = mesh == 0 ? 0 : Ffx.Ptr(mesh + 4);
+            if (world == 0) return null;
+            new ReadOnlySpan<uint>(Ffx.At<uint>(world), 12).CopyTo(words.AsSpan(i * 12, 12));
+        }
+        return words;
+    }
+
+    private static void WriteWorlds(ulong identity, uint[]? words) {
+        if (words is null || !MeshList(identity, out nint meshes, out int count) || count * 12 != words.Length) return;
+        for (int i = 0; i < count; i++) {
+            nint mesh = Ffx.Ptr(meshes + 4 * i);
+            nint world = mesh == 0 ? 0 : Ffx.Ptr(mesh + 4);
+            if (world == 0) return;
+            words.AsSpan(i * 12, 12).CopyTo(new Span<uint>(Ffx.At<uint>(world), 12));
         }
     }
 

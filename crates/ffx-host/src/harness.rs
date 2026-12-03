@@ -30,6 +30,7 @@
 //! | Command | Here |
 //! |---|---|
 //! | `ping`, `stats`, `frame` | the clock's frame; `stats` also counts presents, flips queued and run |
+//! | `pacing start\|stop [file]` | wall-clock counts and intervals between flip returns; the file gets the timeline |
 //! | `wait`, `press`, `key`, `waitfor`, `shotwhen`, `holdfor`, `lockstep`, `call`, `callnext`, `pin`, `loadsave`, `trace`, `events` | as the hook's, at the clock's boundary |
 //! | `devsave <n> [lockstep]` | as the hook's: developer save `n` through the original loader and the archive reader under `debugLoadForViewer` ([`crate::devsave`]) |
 //! | `read`, `readp`, `readabs`, `write`, `writep` | arena memory (a game address is an offset into the arena) |
@@ -37,6 +38,7 @@
 //! | `pad`, `press` | the buttons the clock's `Input_KeyHeld` wrapper answers for |
 //! | `shot <path>` | the back buffer of the update the main thread stands after, as a 32-bit BMP |
 //! | `gfxcapture <dir>` | the layer's recording so far (`capture.ffxgfx`, `calls.txt`) |
+//! | `heap` | the arena heap (`used` bytes below its bump pointer, `left` above it, the free lists' blocks and bytes) and what the D3D11 layer holds ([`crate::gfx::Gfx::held`]) |
 //! | `timing` | since the last `timing`: updates and flips, the host time an update spends in `FFXApplication_animate` and a flip in `Renderer_PresentFlip` (average, longest; ms) |
 //! | `notes` | the run's notes so far (`crate::log::note`: turns, failed threads), as `events` lists |
 //! | `quit` | ends the process (after writing the `--profile` file: [`profile_at_quit`]) |
@@ -67,6 +69,12 @@ static KEY_POLLS: AtomicU32 = AtomicU32::new(0);
 /// Keys the test holds (`DirectInput` scan codes).
 static KEYS: Mutex<[bool; 256]> = Mutex::new([false; 256]);
 static ON: AtomicBool = AtomicBool::new(false);
+
+/// A harness listener runs ([`start`]): a script drives the game, and may
+/// load a save ([`crate::audio::Audio::capture`] waits for it).
+pub(crate) fn active() -> bool {
+    ON.load(Ordering::Relaxed)
+}
 
 /// Lockstep: the main thread holds at boundary `n` while `n >= ALLOWED`.
 static LOCKSTEP: AtomicBool = AtomicBool::new(false);
@@ -120,6 +128,13 @@ enum Job {
     ShotWhen(Range, Vec<u8>, Vec<u8>, u32, String, Option<u32>),
     /// In lockstep: no update until the range matches or the deadline.
     HoldFor(Range, Vec<u8>, Vec<u8>, Instant),
+    /// A battle-kit command ([`crate::battlekit`]): ticked at every
+    /// boundary until it is done; the last field is its outcome.
+    Kit(
+        Box<crate::battlekit::Run>,
+        crate::battlekit::PadState,
+        Option<crate::battlekit::Poll>,
+    ),
 }
 
 static JOBS: Mutex<VecDeque<(Job, Sender<String>)>> = Mutex::new(VecDeque::new());
@@ -447,6 +462,9 @@ const FILE_SYS: u32 = 0x00cc_9c48;
 fn file_open(e: &mut Exec, args: &Args) -> Ret {
     let path = args.stack.first().copied().unwrap_or(0);
     let mode = args.stack.get(1).copied().unwrap_or(0);
+    if path != 0 {
+        log_open(e, path, mode);
+    }
     if enabled() && path != 0 && mode & 0xff != 0 {
         let mem = e.mem();
         let fs: u32 = mem.read(FILE_SYS);
@@ -480,6 +498,36 @@ fn file_open(e: &mut Exec, args: &Args) -> Ret {
     }
     e.call_original(0x0060_7f40, Conv::Thiscall, args)
         .unwrap_or(Ret::eax(1))
+}
+
+/// The open census (`FFX_HOST_OPEN_LOG=<file>`): every path the game opens
+/// through `openFile`, one line each (`r` or `w`, the path as the game gave
+/// it), in any run, harness or not. `docs/voice-language.md` counts the
+/// voice, sound effect and movie files this way.
+fn log_open(e: &mut Exec, path: u32, mode: u32) {
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let p = std::env::var_os("FFX_HOST_OPEN_LOG")?;
+        std::fs::File::create(p).ok().map(Mutex::new)
+    });
+    let Some(log) = log else { return };
+    let mem = e.mem();
+    let mut bytes = Vec::new();
+    for i in 0..1024 {
+        let b: u8 = mem.read(path + i);
+        if b == 0 {
+            break;
+        }
+        bytes.push(b);
+    }
+    if let Ok(mut f) = log.lock() {
+        let _ = writeln!(
+            f,
+            "{} {}",
+            if mode & 0xff != 0 { 'r' } else { 'w' },
+            String::from_utf8_lossy(&bytes)
+        );
+    }
 }
 
 // ---- the frame boundary ----------------------------------------------------
@@ -568,6 +616,15 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                     Job::HoldFor(r, ref value, ref mask, deadline) => {
                         Instant::now() >= deadline || range_matches(e, r, value, mask)
                     }
+                    Job::Kit(ref mut run, ref mut pad, ref mut out) => {
+                        if out.is_none() {
+                            let poll = run.tick(e, frame, pad);
+                            if poll != crate::battlekit::Poll::Pending {
+                                *out = Some(poll);
+                            }
+                        }
+                        out.is_some()
+                    }
                 };
                 if ready {
                     due.push(job);
@@ -601,6 +658,11 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
             }
             Job::LoadSave(spec, lockstep) => {
                 let r = load_save(e, &spec);
+                // a held capture mixer starts with this boundary's turn
+                // (after a load that took; a retry does not release it)
+                if r.is_ok() {
+                    e.shared().audio.release();
+                }
                 crate::log::note(&format!("harness: loadsave {spec} at frame {frame}: {r:?}"));
                 if lockstep && r.is_ok() {
                     LOCKSTEP_REQUEST.store(false, Ordering::Release);
@@ -614,6 +676,9 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
             }
             Job::DevSave(n, lockstep) => {
                 let r = crate::devsave::load(e, n);
+                if r.is_ok() {
+                    e.shared().audio.release();
+                }
                 crate::log::note(&format!("harness: devsave {n} at frame {frame}: {r:?}"));
                 // as for loadsave: the map's load in lockstep from here
                 if lockstep && r.is_ok() {
@@ -625,6 +690,17 @@ fn run_main_jobs(e: &mut Exec, frame: u32) {
                     wake();
                 }
                 let _ = reply.send(r.map_or_else(|e| format!("err {e}"), |s| format!("ok {s}")));
+            }
+            Job::Kit(_, _, out) => {
+                if LOCKSTEP.load(Ordering::Acquire) {
+                    ALLOWED.store(frame, Ordering::Release);
+                    wake();
+                }
+                let _ = reply.send(match out {
+                    Some(crate::battlekit::Poll::Done(s)) => s,
+                    Some(crate::battlekit::Poll::Failed(why)) => format!("err {why}"),
+                    _ => "err kit run ended without an outcome".into(),
+                });
             }
             Job::WaitFor(r, value, mask, _) => {
                 let hit = range_matches(e, r, &value, &mask);
@@ -1040,10 +1116,36 @@ pub(crate) fn leave_title(e: &mut Exec) -> Result<(), String> {
     Ok(())
 }
 
+/// `g_BtlStatus` (`i8`, `0x0112a8e0`): not 0 while a battle runs or ends.
+const BTL_STATUS: u32 = 0x0112_a8e0;
+
+/// The refusal of a load while a battle stands (`status` is `g_BtlStatus`).
+/// The Load menu is only reachable from the title, where no battle runs;
+/// a `loadsave` or `devsave` sent in a battle jumps the map under it, and
+/// the next update met a character rotation of -3.26e36 in `Chr_WrapAngle`, whose loop (the original's too, see docs/harness.md)
+/// has no exit for it: the frame never ended. So a load waits for the
+/// battle to end (`autobattle`, `waitstate battle-ended`).
+fn battle_refusal(status: u8) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "a battle stands (g_BtlStatus {status}): finish it first (autobattle, waitstate battle-ended), a load now would leave its script spinning"
+        ))
+    }
+}
+
+/// [`battle_refusal`] on the game's `g_BtlStatus`.
+pub(crate) fn refuse_in_battle(e: &mut Exec) -> Result<(), String> {
+    battle_refusal(e.mem().read::<u8>(BTL_STATUS))
+}
+
 /// `loadsave <slot | path>` (the hook's `crate::loadsave`, docs/harness.md
 /// "Snapshots and replays"): what the title's Load menu runs once a save
-/// is picked, at the boundary.
-fn load_save(e: &mut Exec, spec: &str) -> Result<String, String> {
+/// is picked, at the boundary. Refused while a battle stands
+/// ([`battle_refusal`]).
+pub(crate) fn load_save(e: &mut Exec, spec: &str) -> Result<String, String> {
+    refuse_in_battle(e)?;
     let path = if let Ok(slot) = spec.parse::<u32>() {
         if slot >= 200 {
             return Err(format!("slot {slot}: the game lists 0..199"));
@@ -1234,6 +1336,21 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             SEEDED_JOBS.load(Ordering::Relaxed),
             CLOTH_WAITS.load(Ordering::Relaxed),
         )),
+        // the heap's and the D3D11 layer's holdings (read only): a leak
+        // shows as `used` growing from one map change to the next
+        "heap" => {
+            let (used, left, blocks, bytes) = shared
+                .heap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats();
+            let held = shared.gfx.lock().as_ref().map(crate::gfx::Gfx::held);
+            Ok(format!(
+                "ok frame {} used {used} left {left} free_blocks {blocks} free_bytes {bytes} {}",
+                now(),
+                held.unwrap_or_default(),
+            ))
+        }
         "wait" => {
             let until = now() + parse(arg(1)?)?;
             ALLOWED.fetch_max(until, Ordering::AcqRel);
@@ -1247,6 +1364,16 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             ALLOWED.fetch_max(limit, Ordering::AcqRel);
             wake();
             Ok(on_game_thread(shared, Job::WaitFor(r, value, mask, limit)))
+        }
+        "waitstate" | "autobattle" | "encounter" => {
+            let run = crate::battlekit::Run::parse(&words.join(" "), now())?;
+            let deadline = run.deadline(now());
+            ALLOWED.fetch_max(deadline, Ordering::AcqRel);
+            wake();
+            Ok(on_game_thread(
+                shared,
+                Job::Kit(Box::new(run), crate::battlekit::PadState::default(), None),
+            ))
         }
         "holdfor" => {
             if !LOCKSTEP.load(Ordering::Acquire) {
@@ -1483,6 +1610,33 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
             }
             Ok(out)
         }
+        // fresh start|stop counts game-issued writes eligible for the
+        // swap-chain back buffer per complete present interval. It does no
+        // readback and does not claim those writes changed visible pixels.
+        "fresh" => match words.as_slice() {
+            ["fresh", "start"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                g.fresh_start()?;
+                Ok(format!(
+                    "ok armed at present {}; ignoring next boundary",
+                    g.presents
+                ))
+            }
+            ["fresh", "stop"] => {
+                let mut gfx = shared.gfx.lock();
+                let g = gfx.as_mut().ok_or("no device yet")?;
+                let report = g.fresh_stop().ok_or("not running")?;
+                Ok(format!(
+                    "ok fresh {}/{} presents; {} write-eligible commands; {} ns",
+                    report.fresh_presents,
+                    report.measured_presents,
+                    report.write_commands,
+                    report.elapsed.as_nanos(),
+                ))
+            }
+            _ => Err("fresh start|stop".into()),
+        },
         // a scene-gate capture (docs/drawdiff.md, "Scene gates"):
         // `gfxcapture <dir> [hash] [frames N] [now] [async]`, `gfxcapture
         // result` (crate::gfx::gate)
@@ -1505,6 +1659,118 @@ fn run(shared: &Arc<Shared>, line: &str) -> Result<String, String> {
         }
         // host time per update and per flip since the last `timing`
         "timing" => Ok(format!("ok {}", shared.clock.timing())),
+        // each thread's call and memory path counters since its start
+        // (`exec::spot::Count`)
+        "calls" => Ok(format!("ok {}", shared.calls())),
+        // per-edge call counts through the router since the last reset
+        // (`crate::edge_prof`, lane directcalls): `edgeprof on`,
+        // `edgeprof` (the top 40, then start over), `edgeprof dump PATH`
+        // (every edge as a TSV file, then start over), `edgeprof off`
+        "edgeprof" => match words.get(1).copied() {
+            Some("on") => {
+                crate::edge_prof::set(true);
+                crate::edge_prof::take(true);
+                Ok("ok".into())
+            }
+            Some("off") => {
+                crate::edge_prof::set(false);
+                Ok("ok".into())
+            }
+            Some("dump") => {
+                use std::fmt::Write as _;
+                let Some(path) = words.get(2) else {
+                    return Err("edgeprof dump PATH".into());
+                };
+                let edges = crate::edge_prof::take(true);
+                let mut out = String::from(
+                    "thread\tkind\tcaller\tcaller_name\tcallee\tcallee_name\tclass\tcalls\n",
+                );
+                for (e, n) in &edges {
+                    let cn = if e.kind == 1 {
+                        shared.port_name(e.caller).unwrap_or("?")
+                    } else {
+                        "-"
+                    };
+                    let en = shared.port_name(e.callee).unwrap_or("?");
+                    let _ = writeln!(
+                        out,
+                        "{:#x}\t{}\t{:#010x}\t{cn}\t{:#010x}\t{en}\t{:?}\t{n}",
+                        e.thread, e.kind, e.caller, e.callee, e.class
+                    );
+                }
+                std::fs::write(path, out).map_err(|e| e.to_string())?;
+                Ok(format!("ok {} edges", edges.len()))
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let mut out = String::from("ok");
+                for (e, n) in crate::edge_prof::take(true).into_iter().take(40) {
+                    let cn = if e.kind == 1 {
+                        shared.port_name(e.caller).unwrap_or("?")
+                    } else {
+                        "-"
+                    };
+                    let en = shared.port_name(e.callee).unwrap_or("?");
+                    let _ = write!(
+                        out,
+                        " t{:#x}:{cn}({:#x})>{en}({:#x}){:?}={n}",
+                        e.thread, e.caller, e.callee, e.class
+                    );
+                }
+                Ok(out)
+            }
+        },
+        // per-import call counts and bytes since the last reset
+        // (`crate::import_prof`, lane guestrender): `importprof on`,
+        // `importprof` (read, then start over), `importprof off`
+        "importprof" => match words.get(1).copied() {
+            Some("on") => {
+                crate::import_prof::set(true);
+                crate::import_prof::take(true);
+                Ok("ok".into())
+            }
+            Some("off") => {
+                crate::import_prof::set(false);
+                Ok("ok".into())
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let mut out = String::from("ok");
+                for (i, c, b) in crate::import_prof::take(true).into_iter().take(24) {
+                    let name = shared.import_name(i).unwrap_or("?");
+                    let _ = write!(out, " {name}={c}/{b}");
+                }
+                Ok(out)
+            }
+        },
+        "pacing" => match words.as_slice() {
+            ["pacing", "start"] => {
+                let mode = shared.clock.pacing.start(shared.clock.is_real())?;
+                Ok(format!("ok clock {mode}"))
+            }
+            ["pacing", "stop"] => Ok(format!("ok {}", shared.clock.pacing.stop()?)),
+            // and the flip returns' times, one line each, to a file
+            ["pacing", "stop", file] => {
+                Ok(format!("ok {}", shared.clock.pacing.stop_dump(Some(file))?))
+            }
+            _ => Err("pacing start|stop [file]".into()),
+        },
+        // where the wall time between two flips goes (`crate::perf`)
+        "frametime" => match words.as_slice() {
+            ["frametime", "start"] => {
+                crate::perf::start(shared.clock.frame(), shared.clock.flips())?;
+                Ok("ok".into())
+            }
+            ["frametime", "stop"] => Ok(format!(
+                "ok {}",
+                crate::perf::stop(shared.clock.frame(), shared.clock.flips(), |port| {
+                    shared
+                        .port_name(port)
+                        .map_or_else(|| format!("{port:#010x}"), ToString::to_string)
+                })?
+            )),
+            _ => Err("frametime start|stop".into()),
+        },
         // the sampler's window (`crate::sample`, `FFX_HOST_SAMPLE`)
         "sample" => match words.get(1).copied() {
             Some("reset") if crate::sample::reset(shared) => Ok("ok".into()),
@@ -1619,6 +1885,7 @@ fn quit(shared: &Shared) {
         eprintln!("{line}");
     }
     write_profile(shared);
+    crate::hook_hits::flush();
     crate::sample::finish_global(shared);
     // run-all.sh fails a run with any (docs/harness.md)
     eprintln!("{}", crate::log::bad_accesses_line());
@@ -1635,6 +1902,41 @@ fn quit(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `loadsave` and `devsave` end at the guard while `g_BtlStatus` is not
+    /// 0 (before they read a save or touch the game), and go on past it
+    /// at 0 (to their own argument checks, which an out-of-range slot
+    /// fails): dropping `refuse_in_battle` from either breaks this.
+    #[test]
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn loadsave_and_devsave_are_refused_in_a_battle() {
+        let mut e = crate::exec::fastpath_tests::boot(crate::table::Table::new(), &[]);
+        e.shared()
+            .arena()
+            .map(BTL_STATUS & !0xfff, 0x1000, "btl")
+            .unwrap();
+        for status in [1u8, 2, 0x17, 0x21] {
+            e.mem().write(BTL_STATUS, status);
+            let err = load_save(&mut e, "250").unwrap_err();
+            assert!(err.contains("a battle stands"), "loadsave {status}: {err}");
+            let err = crate::devsave::load(&mut e, 0).unwrap_err();
+            assert!(err.contains("a battle stands"), "devsave {status}: {err}");
+        }
+        e.mem().write(BTL_STATUS, 0u8);
+        let err = load_save(&mut e, "250").unwrap_err();
+        assert!(err.contains("the game lists 0..199"), "{err}");
+        let err = crate::devsave::load(&mut e, 0).unwrap_err();
+        assert!(err.contains("the archive holds"), "{err}");
+    }
+
+    #[test]
+    fn a_load_waits_for_the_battle_to_end() {
+        assert!(battle_refusal(0).is_ok());
+        for status in [1, 2, 0x17, 0x21] {
+            let err = battle_refusal(status).unwrap_err();
+            assert!(err.contains("a battle stands"), "{err}");
+        }
+    }
 
     #[test]
     fn button_names_and_masks() {

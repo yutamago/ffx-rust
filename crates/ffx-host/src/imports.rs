@@ -246,6 +246,25 @@ impl Heap {
         }
         mem.read(p - 4)
     }
+
+    /// The heap's use, for statistics (the harness's `heap`): the bytes
+    /// below the bump pointer (headers included), the bytes left above
+    /// it, and the free lists' blocks and bytes.
+    #[must_use]
+    pub fn stats(&self) -> (u32, u32, usize, u64) {
+        let blocks: usize = self.free.values().map(Vec::len).sum();
+        let bytes: u64 = self
+            .free
+            .iter()
+            .map(|(&size, list)| u64::from(size) * u64::try_from(list.len()).unwrap_or(0))
+            .sum();
+        (
+            self.next - self.range.0,
+            self.range.1 - self.next,
+            blocks,
+            bytes,
+        )
+    }
 }
 
 pub(crate) fn a(args: &Args, i: usize) -> u32 {
@@ -337,9 +356,8 @@ fn calloc(e: &mut Exec, args: &Args) -> Ret {
         return Ret::eax(0);
     };
     let p = e.alloc(n);
-    let mut mem = e.mem();
     if p != 0 {
-        mem.write_bytes(p, &vec![0; n as usize]);
+        e.mem().0.fill_bytes(p, 0, n);
     }
     Ret::eax(p)
 }
@@ -351,18 +369,16 @@ fn free(e: &mut Exec, args: &Args) -> Ret {
 
 /// `_recalloc(p, n, size)` / `realloc(p, size)` share this.
 pub(crate) fn resize(e: &mut Exec, p: u32, size: u32, zero: bool) -> u32 {
-    let mut mem = e.mem();
     let old = e.size_of(p);
     let q = e.alloc(size);
     if q == 0 {
         return 0;
     }
     let keep = old.min(size);
-    let mut buf = vec![0; keep as usize];
-    mem.read_bytes(p, &mut buf);
-    mem.write_bytes(q, &buf);
+    let mem = e.mem().0;
+    mem.copy_within(q, p, keep);
     if zero && size > keep {
-        mem.write_bytes(q + keep, &vec![0; (size - keep) as usize]);
+        mem.fill_bytes(q + keep, 0, size - keep);
     }
     e.release(p);
     q
@@ -374,18 +390,53 @@ fn recalloc(e: &mut Exec, args: &Args) -> Ret {
 }
 
 fn memset(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
-    #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
-    mem.write_bytes(a(args, 0), &vec![a(args, 1) as u8; a(args, 2) as usize]);
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Fill.run(e.mem().0, &words))
 }
 
 fn memcpy(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
-    let mut buf = vec![0; a(args, 2) as usize];
-    mem.read_bytes(a(args, 1), &mut buf);
-    mem.write_bytes(a(args, 0), &buf);
-    Ret::eax(a(args, 0))
+    let words = [a(args, 0), a(args, 1), a(args, 2)];
+    Ret::eax(BlockOp::Copy.run(e.mem().0, &words))
+}
+
+/// Which of the C runtime's block functions an import's Rust side is, for
+/// [`crate::exec`]'s native call path (`FFX_HOST_FAST_IMPORTS`,
+/// [`crate::Options::fast_imports`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockOp {
+    /// `memset(dst, byte, n)`.
+    Fill,
+    /// `memcpy` and `memmove(dst, src, n)` (one body: overlap safe).
+    Copy,
+}
+
+impl BlockOp {
+    /// What the import `DLL!name` is, when it is one of the C runtime's
+    /// block functions (the [`TABLE`]'s `memset`, `memcpy` and `memmove`;
+    /// the caller has checked it has its Rust side bound).
+    pub(crate) fn of_name(name: &str) -> Option<Self> {
+        let (dll, func) = name.split_once('!')?;
+        if !dll.eq_ignore_ascii_case(CRT) {
+            return None;
+        }
+        match func {
+            "memset" => Some(Self::Fill),
+            "memcpy" | "memmove" => Some(Self::Copy),
+            _ => None,
+        }
+    }
+
+    /// The call on the words `(dst, byte | src, n)` as the import does it:
+    /// the bytes moved in `arena`, `dst` returned.
+    #[inline]
+    pub(crate) fn run(self, arena: &crate::arena::Arena, stack: &[u32; 3]) -> u32 {
+        match self {
+            #[allow(clippy::cast_possible_truncation)] // the byte, as memset takes it
+            Self::Fill => arena.fill_bytes(stack[0], stack[1] as u8, stack[2]),
+            Self::Copy => arena.copy_within(stack[0], stack[1], stack[2]),
+        }
+        stack[0]
+    }
 }
 
 fn strlen_at(mem: &impl Mem, mut p: u32) -> u32 {
@@ -397,12 +448,9 @@ fn strlen_at(mem: &impl Mem, mut p: u32) -> u32 {
 }
 
 fn strdup(e: &mut Exec, args: &Args) -> Ret {
-    let mut mem = e.mem();
-    let n = strlen_at(&mem, a(args, 0)) + 1;
-    let mut buf = vec![0; n as usize];
-    mem.read_bytes(a(args, 0), &mut buf);
+    let n = strlen_at(&e.mem(), a(args, 0)) + 1;
     let q = e.alloc(n);
-    mem.write_bytes(q, &buf);
+    e.mem().0.copy_within(q, a(args, 0), n);
     Ret::eax(q)
 }
 
@@ -419,8 +467,61 @@ fn srand(e: &mut Exec, args: &Args) -> Ret {
 
 /// `exit`, `_exit`, `_amsg_exit`, `abort`, `ExitProcess`: the run ends.
 fn exit(e: &mut Exec, args: &Args) -> Ret {
+    clear_execution_state();
     e.end(Stop::Milestone(format!("exit({:#x})", a(args, 0))));
     Ret::VOID
+}
+
+/// `ES_CONTINUOUS`.
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+/// Whether the real `SetThreadExecutionState` got the game's flags.
+static EXECUTION_FORWARDED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `SetThreadExecutionState` (`PApplication_Startup_00629a40` passes
+/// `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`,
+/// `docs/formats/platform.md`). The stand-in answers 1 and ignores the
+/// flags; with the `keep-display-awake` fix (`docs/fixes.md`) the flags go
+/// to Windows, so the system and the display stay awake while the game runs.
+fn set_thread_execution_state(_: &mut Exec, args: &Args) -> Ret {
+    let fix = ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::KeepDisplayAwake);
+    let harness = std::env::var_os("FFX_HARNESS").is_some();
+    Ret::eax(execution_state_with(
+        a(args, 0),
+        fix,
+        harness,
+        real_execution_state,
+    ))
+}
+
+/// The stand-in's answer (1), with the flags handed to `forward` only when
+/// `fix` is on and the run is no harness run.
+fn execution_state_with(flags: u32, fix: bool, harness: bool, forward: impl FnOnce(u32)) -> u32 {
+    if fix && !harness {
+        forward(flags);
+        EXECUTION_FORWARDED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    1
+}
+
+/// The real call, on Windows only. The state lasts for the calling thread
+/// (the game's).
+fn real_execution_state(flags: u32) {
+    #[cfg(windows)]
+    // SAFETY: a plain call with the game's flags.
+    unsafe {
+        windows_sys::Win32::System::Power::SetThreadExecutionState(flags);
+    }
+    #[cfg(not(windows))]
+    let _ = flags;
+}
+
+/// At the game's end, lets the system sleep again if the flags went to
+/// Windows (`ES_CONTINUOUS` alone resets the state).
+fn clear_execution_state() {
+    if EXECUTION_FORWARDED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        real_execution_state(ES_CONTINUOUS);
+    }
 }
 
 // ---- KERNEL32 stand-ins (deterministic) ----------------------------------
@@ -452,9 +553,8 @@ fn startup_info(e: &mut Exec, args: &Args) -> Ret {
 /// `HeapAlloc(heap, flags, size)`.
 fn heap_alloc(e: &mut Exec, args: &Args) -> Ret {
     let p = e.alloc(a(args, 2));
-    let mut mem = e.mem();
     if p != 0 && a(args, 1) & 8 != 0 {
-        mem.write_bytes(p, &vec![0; a(args, 2) as usize]);
+        e.mem().0.fill_bytes(p, 0, a(args, 2));
     }
     Ret::eax(p)
 }
@@ -1141,7 +1241,13 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
     (K32, "VirtualFree", Conv::Stdcall, 3, one),
     (K32, "SetThreadPriority", Conv::Stdcall, 2, one),
     (K32, "GetSystemInfo", Conv::Stdcall, 1, system_info),
-    (K32, "SetThreadExecutionState", Conv::Stdcall, 1, one),
+    (
+        K32,
+        "SetThreadExecutionState",
+        Conv::Stdcall,
+        1,
+        set_thread_execution_state,
+    ),
     (K32, "ExitProcess", Conv::Stdcall, 1, exit),
     (K32, "GetStartupInfoW", Conv::Stdcall, 1, startup_info),
     (K32, "GetThreadLocale", Conv::Stdcall, 0, thread_locale),
@@ -1282,7 +1388,7 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
         "RegisterDeviceNotificationA",
         Conv::Stdcall,
         3,
-        new_handle,
+        crate::window::register_device_notification,
     ),
     (
         "USER32.dll",
@@ -1305,6 +1411,59 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`BlockOp::of_name`] names exactly the [`TABLE`] entries whose Rust
+    /// side is `memset` or `memcpy`, each a three-word cdecl call.
+    #[test]
+    fn block_ops_are_the_tables_memset_and_memcpy() {
+        let mut found = 0;
+        for &(dll, name, conv, words, run) in TABLE {
+            let by_name = BlockOp::of_name(&format!("{dll}!{name}"));
+            let is = |f: ImportFn| run as usize == f as usize;
+            let by_fn = if is(memset) {
+                Some(BlockOp::Fill)
+            } else if is(memcpy) {
+                Some(BlockOp::Copy)
+            } else {
+                None
+            };
+            assert_eq!(by_name, by_fn, "{dll}!{name}");
+            if by_name.is_some() {
+                assert_eq!((conv, words), (Conv::Cdecl, 3), "{name}");
+                found += 1;
+            }
+        }
+        assert_eq!(found, 3, "memset, memcpy, memmove");
+        assert_eq!(BlockOp::of_name("msvcr110.dll!memcpy"), Some(BlockOp::Copy));
+        assert_eq!(BlockOp::of_name("MSVCP110.dll!memcpy"), None);
+    }
+
+    /// Fix off (today): the stand-in answers 1 and forwards nothing.
+    #[test]
+    fn execution_state_is_not_forwarded_without_the_fix() {
+        let mut got = None;
+        assert_eq!(
+            execution_state_with(0x8000_0003, false, false, |f| got = Some(f)),
+            1
+        );
+        assert_eq!(got, None);
+    }
+
+    /// Fix on: the game's flags reach Windows unchanged (the system and
+    /// display stay awake); under the harness nothing is forwarded.
+    #[test]
+    fn execution_state_is_forwarded_with_the_fix_except_in_the_harness() {
+        let mut got = None;
+        assert_eq!(
+            execution_state_with(0x8000_0003, true, false, |f| got = Some(f)),
+            1
+        );
+        assert_eq!(got, Some(0x8000_0003));
+        let mut got = None;
+        execution_state_with(0x8000_0003, true, true, |f| got = Some(f));
+        assert_eq!(got, None);
+        EXECUTION_FORWARDED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
 
     #[test]
     fn a_commit_inside_a_reservation_maps_nothing() {

@@ -1,0 +1,9 @@
+# allow list of the ui-menu gate (tools/replays/draw-ui-menu.txt; docs/drawdiff.md, "Scene gates"): the deck gate's
+# only entry (allow/gate/menu.txt). Baseline: the hash-mode ORIGINAL runs g-uimenu-h-orig / g-uimenu-h-orig2
+# (2026-12-02) agree in every draw of menu-main, menu-items and menu-esc (0 differences with no entry at all). The
+# entries an earlier non-hash pair (g-uimenu-orig / -orig2) needed (the animated quad's rings vb0 and vb3, the item
+# list's row quads with 72 against 48 indices) did not show in the hash-mode pair and are gone; if they come back, the
+# gate fails and names the draw.
+[*]
+
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (the original's words are what the caller left, equal between the two original runs; ffx-rust.exe writes a constant ring)

@@ -23,32 +23,40 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ffx_bridge::Mem as _;
 use ffx_sound::mixer::BLOCK;
 use ffx_sound::replay::{Call, Engine, Files};
 
-use crate::exec::{Exec, Trap};
+use crate::exec::{Exec, Shared, Trap};
 
 mod movie;
 
 /// Starts the platform's device output once
 /// (`crate::platform::Platform::audio_start`; on Windows WASAPI, shared
-/// mode, the hook's `rust_audio_out.rs`). Off in harness games (their
-/// clock is virtual, as the hook keeps it off under the virtual clock)
-/// unless `FFX_RUST_AUDIO_OUT=1`; off with `--audio-wav`. Whether it was
-/// asked to start (the mix is FMOD's stereo one then, whether or not the
-/// platform has a device).
-fn start_device(wav: bool) -> bool {
+/// mode, the hook's `rust_audio_out.rs`). Off on the virtual clock (a
+/// harness game, a test: the mix would reach the speakers at the run's
+/// speed, too fast and broken up; the hook keeps it off there too) and in
+/// harness games, unless `FFX_RUST_AUDIO_OUT=1`; off with `--audio-wav`.
+/// Whether it was asked to start (the mix is FMOD's stereo one then,
+/// whether or not the platform has a device).
+fn start_device(wav: bool, real_clock: bool) -> bool {
     let env = |n: &str| std::env::var(n).unwrap_or_default();
     let harness = !env("FFX_HARNESS").is_empty();
-    if wav || (harness && env("FFX_RUST_AUDIO_OUT") != "1") {
+    if !device_wanted(wav, real_clock, harness, &env("FFX_RUST_AUDIO_OUT")) {
         return false;
     }
     crate::platform::get().audio_start();
     true
+}
+
+/// [`start_device`]'s rule: no device with a capture file; on the virtual
+/// clock or in a harness game only when `out` (`FFX_RUST_AUDIO_OUT`) is
+/// `1`.
+fn device_wanted(wav: bool, real_clock: bool, harness: bool, out: &str) -> bool {
+    !wav && ((real_clock && !harness) || out == "1")
 }
 
 /// Frames the feeder keeps queued for the device by default: the device's
@@ -163,6 +171,9 @@ use crate::table::{Args, Conv, Ret};
 const OK: u32 = 0;
 /// `FMOD_ERR_INVALID_PARAM`.
 const ERR_PARAM: u32 = 0x25;
+/// `FMOD_ERR_EVENT_NOTFOUND` (the game tests 0x59 for it: "voiceRead:
+/// mVoiceEvent not find!").
+const ERR_EVENT_NOT_FOUND: u32 = 0x59;
 /// `FMOD_ERR_FILE_NOTFOUND`.
 const ERR_FILE_NOT_FOUND: u32 = 0x17;
 /// Where the game's sound files are, as it names them to FMOD.
@@ -315,6 +326,9 @@ impl State {
 /// The mixer's state (`Shared::audio`).
 #[derive(Default)]
 pub struct Audio {
+    /// Keep game-facing commands ordered across wave preparation. The feeder
+    /// only needs `state`, so it can mix while guest file callbacks run.
+    commands: Mutex<()>,
     state: Mutex<Option<State>>,
     /// Where the mix goes (`--audio-wav`), set before the run.
     pub wav: Mutex<Option<std::path::PathBuf>>,
@@ -325,6 +339,10 @@ pub struct Audio {
     /// this times [`BLOCK`], FMOD's `System::getDSPClock` after as many
     /// `EventSystem::update`s.
     blocks: AtomicU64,
+    /// The capture's mixer waits for the map's load: `EventSystem::update`
+    /// mixes nothing and counts nothing until [`Audio::release`] (the
+    /// harness's `loadsave` and `devsave`). See [`Audio::capture`].
+    held: AtomicBool,
 }
 
 impl std::fmt::Debug for Audio {
@@ -340,12 +358,39 @@ impl Audio {
     /// gets the format line and, later, one line per [`Audio::mark`].
     /// Call before the run.
     ///
+    /// With `FFX_AUDIO_HOLD=1` under a harness, the mixer is held until the
+    /// harness loads a save or the `audiomark start` ([`Audio::release`]),
+    /// and without it the mixer runs from the start. The original's FMOD
+    /// `EventSystem::update` ran in two modes at the start of a `load
+    /// direct` capture (docs/harness.md, "Where the original's mixer
+    /// starts"): in one the first update came at the boundary of the load,
+    /// after the boot and the title ran without one (`updates 1` at the
+    /// start mark, sample 1,600); in the other, an update every frame from
+    /// the boot on, which leaves the title's sounds and the load's fade-in
+    /// mid-phase at the mark by as many blocks as the boot took frames (158
+    /// to 163 in six menu-browse runs), so two runs of it never agree
+    /// sample for sample. The hold makes the original start in the first
+    /// mode and the port does the same. Five of the six references
+    /// (menu-browse, battle-attack, event-besaid, movie-fmv, battle-shout)
+    /// were recorded with the hold on, 2026-12-02, each pair of original
+    /// runs agreeing sample for sample; the older every-frame references
+    /// of event-besaid, movie-fmv and battle-shout are replaced.
+    /// battle-ifrit has none (its save slot is missing).
+    ///
     /// # Errors
     /// When the marks file can't be made.
     pub fn capture(&self, wav: &std::path::Path) -> std::io::Result<()> {
+        // opt-in (`FFX_AUDIO_HOLD=1`, which `run-all.sh --audio` sets): a
+        // capture that never loads a save would stay silent
+        let hold = std::env::var("FFX_AUDIO_HOLD").is_ok_and(|v| v == "1");
+        self.capture_held(wav, hold && crate::harness::active())
+    }
+
+    fn capture_held(&self, wav: &std::path::Path, hold: bool) -> std::io::Result<()> {
         if let Ok(mut w) = self.wav.lock() {
             *w = Some(wav.to_owned());
         }
+        self.held.store(hold, Ordering::Release);
         let mut name = wav.as_os_str().to_owned();
         name.push(".marks");
         let mut f = std::fs::File::create(std::path::PathBuf::from(name))?;
@@ -363,9 +408,25 @@ impl Audio {
     /// `turns`: FMOD ticks in turns ([`crate::clock::Clock::fmod_turn_state`]),
     /// `late`: turns the boundary gave up waiting for.
     pub fn mark(&self, name: &str, frame: u32, turns: bool, late: u32) -> String {
+        // the window starts here: a mixer still held would count nothing in it
+        if name == "start" {
+            self.release();
+        }
         let blocks = self.blocks.load(Ordering::Acquire);
         self.mark_line(&mark_line(name, frame, blocks, late, turns));
         mark_reply(frame, blocks, late)
+    }
+
+    /// The harness loaded a save or marked `start`: the held mixer ([`Audio::capture`]) runs
+    /// from the next `EventSystem::update` on.
+    pub fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
+    /// Whether the mixer is held ([`Audio::capture`]).
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::Acquire)
     }
 
     /// A turn the boundary gave up waiting for (the hook's `late` line).
@@ -401,6 +462,11 @@ impl Audio {
 /// Runs `f` on the state (made on first use).
 fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     let shared = Arc::clone(e.shared());
+    let _command = shared.audio.commands.lock().ok()?;
+    with_state(&shared, e, f)
+}
+
+fn with_state<T>(shared: &Arc<Shared>, e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     let mut guard = shared.audio.state.lock().ok()?;
     if guard.is_none() {
         let files = Arc::new(Mutex::new(GameFiles::default()));
@@ -411,14 +477,15 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
             .ok()
             .and_then(|w| w.clone())
             .and_then(|p| wav_file(&p));
-        let device = start_device(wav.is_some());
-        let fed = device && e.shared().clock.is_real();
+        let device = start_device(wav.is_some(), e.shared().clock.is_real());
+        let mut fed = device && e.shared().clock.is_real();
         if fed {
-            let weak = Arc::downgrade(&shared);
+            let weak = Arc::downgrade(shared);
             let spawned = std::thread::Builder::new()
                 .name("ffx-rust-audio-feeder".into())
                 .spawn(move || feeder(&weak));
             if let Err(err) = spawned {
+                fed = false;
                 crate::log::note(&format!("fmod: no feeder thread: {err}"));
             }
         }
@@ -426,6 +493,11 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
         // the device: FMOD's stereo speaker mode (pans, mono waves on both
         // sides); the capture and harness games keep the raw one
         engine.stereo = device;
+        // FFX_HOST_EVENT_TRACE=1: every FMOD Designer event the game starts,
+        // ends or asks for and does not find, as notes (docs/voice-language.md)
+        if std::env::var_os("FFX_HOST_EVENT_TRACE").is_some() {
+            engine.trace = Some(Vec::new());
+        }
         *guard = Some(State {
             engine,
             files,
@@ -445,6 +517,26 @@ fn with<T>(e: &mut Exec, f: impl FnOnce(&mut State) -> T) -> Option<T> {
     }
     let s = guard.as_mut()?;
     Some(with_exec(e, || f(s)))
+}
+
+fn indexed_event(e: &mut Exec, group: u32, index: u32) -> Option<u32> {
+    let shared = Arc::clone(e.shared());
+    let _command = shared.audio.commands.lock().ok()?;
+    let (handle, plan) = with_state(&shared, e, |state| {
+        let handle = state.handle();
+        let plan = state
+            .engine
+            .plan_indexed_event(group, index)
+            .map(|plan| (plan, SharedFiles(Arc::clone(&state.files))));
+        (handle, plan)
+    })?;
+    if let Some((plan, mut files)) = plan {
+        let prepared = with_exec(e, || plan.prepare(&mut files));
+        with_state(&shared, e, |state| {
+            state.engine.install_indexed_event(prepared, handle)
+        })?;
+    }
+    Some(handle)
 }
 
 /// The marks file's first lines: the hook's header and the format FMOD's
@@ -639,26 +731,34 @@ fn object_method(e: &mut Exec, tag: u32, args: &Args) -> Ret {
             let Some(name) = cstr(e, w(1)) else {
                 return Ret::eax(ERR_PARAM);
             };
-            let h = with(e, |s| {
-                let h = s.handle();
-                s.call("EventGroupI::getEvent", &[this], &[(3, h)], &[(1, name)]);
+            // FMOD answers a name the group does not hold with
+            // FMOD_ERR_EVENT_NOTFOUND and leaves the event pointer alone:
+            // the game prints "voiceRead: mVoiceEvent not find!", has no
+            // event, and a voice nobody can hear is not waited for
+            // (FmodVoice_start with no event: not playing). A handle for
+            // an event that was never there made it a playing voice with
+            // no length until its first update cleared it.
+            let found = with(e, |s| {
+                let missing = s.engine.has_event_named(this, &name) == Some(false);
+                let h = (!missing).then(|| s.handle());
+                s.call(
+                    "EventGroupI::getEvent",
+                    &[this],
+                    &[(3, h.unwrap_or(0))],
+                    &[(1, name)],
+                );
+                flush_trace(s);
                 h
             });
-            put(e, w(3), h.unwrap_or(0));
+            if found == Some(None) {
+                return Ret::eax(ERR_EVENT_NOT_FOUND);
+            }
+            put(e, w(3), found.flatten().unwrap_or(0));
             OK
         }
         (KIND_GROUP, 9) => {
             let index = w(1);
-            let h = with(e, |s| {
-                let h = s.handle();
-                s.call(
-                    "EventGroupI::getEventByIndex",
-                    &[this, index],
-                    &[(3, h)],
-                    &[],
-                );
-                h
-            });
+            let h = indexed_event(e, this, index);
             put(e, w(3), h.unwrap_or(0));
             OK
         }
@@ -683,29 +783,50 @@ fn ok(_: &mut Exec, _: &Args) -> Ret {
     Ret::eax(OK)
 }
 
+/// The engine's event log ([`ffx_sound::replay::Engine::trace`]) as notes.
+fn flush_trace(s: &mut State) {
+    for line in s.engine.take_trace() {
+        crate::log::note(&format!("fmod: {line}"));
+    }
+}
+
+/// One `EventSystem::update`'s mix: a block to the WAV (or the device)
+/// unless the feeder mixes or the capture is `held`, and the end callbacks
+/// raised so far. Returns whether it mixed (the block count's step).
+fn update_block(s: &mut State, held: bool) -> (bool, Vec<(u32, u32, u32, u32)>) {
+    let mixed = !s.fed && !held;
+    if mixed {
+        let block = mix_block(s);
+        if let Some(f) = s.wav.as_mut() {
+            let bytes: Vec<u8> = block.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let _ = f.write_all(&bytes);
+        } else {
+            crate::platform::get().audio_push(&block);
+        }
+    }
+    flush_trace(s);
+    let due = std::mem::take(&mut s.due)
+        .into_iter()
+        .filter_map(|(ev, kind)| s.callbacks.get(&ev).map(|&(f, u)| (ev, kind, f, u)))
+        .collect();
+    (mixed, due)
+}
+
 /// `EventSystem::update`: one block, then the end callbacks (outside the
 /// state's lock: the game's callback may call FMOD again).
 /// With the feeder ([`feeder`]) it mixes nothing: the callbacks and movie
 /// reads of the blocks the feeder mixed since the last one.
 fn event_system_update(e: &mut Exec, _: &Args) -> Ret {
-    let mut fed = false;
+    // a held capture ([`Audio::capture`]) mixes and counts nothing, but its
+    // callbacks and movie reads still come
+    let held = e.shared().audio.is_held();
+    let mut mixed = false;
     let due = with(e, |s| {
-        fed = s.fed;
-        if !s.fed {
-            let block = mix_block(s);
-            if let Some(f) = s.wav.as_mut() {
-                let bytes: Vec<u8> = block.iter().flat_map(|x| x.to_le_bytes()).collect();
-                let _ = f.write_all(&bytes);
-            } else {
-                crate::platform::get().audio_push(&block);
-            }
-        }
-        std::mem::take(&mut s.due)
-            .into_iter()
-            .filter_map(|(ev, kind)| s.callbacks.get(&ev).map(|&(f, u)| (ev, kind, f, u)))
-            .collect::<Vec<_>>()
+        let (m, due) = update_block(s, held);
+        mixed = m;
+        due
     });
-    if due.is_some() && !fed {
+    if due.is_some() && mixed {
         e.shared().audio.blocks.fetch_add(1, Ordering::AcqRel);
     }
     let due = due.unwrap_or_default();
@@ -1383,6 +1504,21 @@ pub const TABLE: &[(&str, &str, Conv, usize, ImportFn)] = &[
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_speakers_play_only_a_real_clock_game() {
+        // the player
+        assert!(device_wanted(false, true, false, ""));
+        // a test or a replay on the virtual clock, a harness game: silent
+        assert!(!device_wanted(false, false, false, ""));
+        assert!(!device_wanted(false, true, true, ""));
+        assert!(!device_wanted(false, false, true, "0"));
+        // asked for
+        assert!(device_wanted(false, false, false, "1"));
+        assert!(device_wanted(false, true, true, "1"));
+        // a capture file: never
+        assert!(!device_wanted(true, true, false, "1"));
+    }
+
     /// The lines of a reference capture's marks file (battle-attack, the
     /// hook's `FFX_AUDIO_WAV` on the original code), field for field.
     #[test]
@@ -1400,6 +1536,65 @@ mod tests {
             mark_reply(1315, 1179, 0),
             "ok frame 1315 sample 1886400 updates 1179 free 0 late 0"
         );
+    }
+
+    #[test]
+    fn a_held_capture_mixes_nothing_until_released() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-hold-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Audio::default();
+        // no capture: the mixer runs from the start
+        assert!(!a.is_held());
+        // a capture outside the harness, or without the opt-in, runs too
+        a.capture(&dir.join("x.wav")).unwrap();
+        assert!(!a.is_held());
+        a.capture_held(&dir.join("x.wav"), true).unwrap();
+        assert!(a.is_held());
+        // the update path: no block, no count, no WAV bytes while held
+        let wav = dir.join("held.wav");
+        let mut s = State {
+            engine: Engine::new(SharedFiles(Arc::new(Mutex::new(GameFiles::default())))),
+            files: Arc::new(Mutex::new(GameFiles::default())),
+            next: 0x100,
+            callbacks: HashMap::new(),
+            sounds: HashMap::new(),
+            subsounds: HashMap::new(),
+            movie: None,
+            reads: 0,
+            due: Vec::new(),
+            fed: false,
+            wav: wav_file(&wav),
+            updates: 0,
+            project_vt: 0,
+            group_vt: 0,
+        };
+        let len = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+        let header = len(&wav);
+        for _ in 0..3 {
+            let (mixed, _) = update_block(&mut s, a.is_held());
+            assert!(!mixed);
+        }
+        assert_eq!((s.updates, len(&wav)), (0, header));
+        // released: the first update after it is block 1
+        a.release();
+        let (mixed, _) = update_block(&mut s, a.is_held());
+        assert!(mixed);
+        assert_eq!(s.updates, 1);
+        s.wav = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_start_mark_releases_a_held_capture() {
+        let dir = std::env::temp_dir().join(format!("ffx-host-holdmark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Audio::default();
+        a.capture_held(&dir.join("x.wav"), true).unwrap();
+        let _ = a.mark("other", 1, true, 0);
+        assert!(a.is_held());
+        let _ = a.mark("start", 2, true, 0);
+        assert!(!a.is_held());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1462,5 +1657,117 @@ mod tests {
             a.mark("end", 9, false, 0),
             "ok frame 9 sample 0 updates 0 free 0 late 0"
         );
+    }
+
+    /// A one-event project (`loop/fixture`) on the engine, its group `loop`
+    /// handed out as `group` as `EventProjectI::getGroup` does.
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn group_with_one_event(e: &mut Exec, group: u32) {
+        use ffx_sound::fev::{
+            Bank as ProjectBank, Category, Event, Group, Layer, Project, SoundDef, Wave,
+        };
+        let event = Event {
+            name: "fixture".to_owned(),
+            guid: [0; 16],
+            volume: 1.0,
+            pitch: 0.0,
+            pitch_randomization: 0.0,
+            volume_randomization: 0.0,
+            mode: 0,
+            max_playbacks: 1,
+            flags: 0,
+            layers: vec![Layer {
+                sound_def: 0,
+                oneshot: true,
+            }],
+            category: "master".to_owned(),
+            raw: [0; 36],
+        };
+        let project = Project {
+            name: "fixture".to_owned(),
+            version: 1,
+            banks: vec![ProjectBank {
+                name: "fixture".to_owned(),
+                mode: 0,
+                max_streams: 1,
+            }],
+            category: Category {
+                name: "master".to_owned(),
+                volume: 1.0,
+                pitch: 1.0,
+                children: vec![],
+            },
+            groups: vec![Group {
+                name: "loop".to_owned(),
+                groups: vec![],
+                events: vec![event],
+            }],
+            configs: vec![],
+            sound_defs: vec![SoundDef {
+                name: "fixture".to_owned(),
+                config: 0,
+                waves: vec![Wave {
+                    file: "voice.wav".to_owned(),
+                    bank: 0,
+                    index: 0,
+                    length_ms: 1,
+                    weight: 100,
+                }],
+            }],
+        };
+        with(e, |s| {
+            s.engine.install_project(1, project, "fixture/fixture.fsb");
+            s.call(
+                "EventProjectI::getGroup",
+                &[1],
+                &[(3, group)],
+                &[(1, "loop".to_owned())],
+            );
+        })
+        .unwrap();
+    }
+
+    /// `EventGroupI::getEvent(name, mode, &event)` through the host's
+    /// trap: the result and the word the event pointer holds after.
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn get_event(e: &mut Exec, group: u32, name: &str) -> (u32, u32) {
+        use crate::exec::fastpath_tests::DATA;
+        const NAME: u32 = DATA + 0x100;
+        const OUT: u32 = DATA + 0x200;
+        const UNTOUCHED: u32 = 0xdead_beef;
+        {
+            let mut mem = e.mem();
+            for (i, b) in name.bytes().chain([0]).enumerate() {
+                mem.write(NAME + u32::try_from(i).unwrap(), b);
+            }
+            mem.write(OUT, UNTOUCHED);
+        }
+        let args = Args {
+            stack: vec![group, NAME, 0, OUT],
+            ..Args::default()
+        };
+        let r = object_method(e, (KIND_GROUP << 8) | 8, &args);
+        let out: u32 = e.mem().read(OUT);
+        (r.eax, out)
+    }
+
+    /// FMOD answers a name the group does not hold with
+    /// `FMOD_ERR_EVENT_NOTFOUND` and does not write the event pointer;
+    /// a name it holds is `FMOD_OK` and a handle.
+    #[test]
+    #[cfg(not(feature = "dev-unicorn"))]
+    fn get_event_of_a_missing_name_is_event_not_found_and_writes_nothing() {
+        let mut e = crate::exec::fastpath_tests::boot(crate::table::Table::new(), &[]);
+        group_with_one_event(&mut e, 7);
+        assert_eq!(get_event(&mut e, 7, "010203ga"), (0x59, 0xdead_beef));
+        assert_eq!(get_event(&mut e, 7, "fixture").0, OK);
+        let (r, handle) = get_event(&mut e, 7, "fixture");
+        assert_eq!(r, OK);
+        assert_ne!(handle, 0xdead_beef);
+        assert_ne!(handle, 0);
+        // a group the engine does not follow keeps the old answer: a handle
+        let (r, handle) = get_event(&mut e, 99, "010203ga");
+        assert_eq!(r, OK);
+        assert_ne!(handle, 0xdead_beef);
     }
 }

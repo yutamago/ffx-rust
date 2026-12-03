@@ -1,0 +1,8 @@
+# allow list of the fx-overdrive gate (tools/replays/draw-fx-overdrive-s5.txt on the stand-in save slot 5;
+# docs/drawdiff.md, "Scene gates"), with fx-overdrive.tolerances.txt (the bounded entries). Baseline: the two hash-mode
+# ORIGINAL runs g-fxod-o1 / g-fxod-o2 (2026-12-02) and the port's run g-fxod-rust.
+[*]
+
+resource vs=4b348451d7564b41 field=vb3 cause: NoTexture quad's UVs are stale element words (not sampled), as allow/gate/menu.txt (equal between the two original runs; ffx-rust.exe writes a constant ring)
+resource vs=1d1e29b68503e9b0 field=vb2 cause: the animated quad's ring bytes (vb2, 64 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4; its other slots are compared)
+resource vs=1d1e29b68503e9b0 field=vb3 cause: the animated quad's ring bytes (vb3, 96 B) differ between two original runs (animation phase; seen at battle-overdrive-3 and -4)

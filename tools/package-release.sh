@@ -101,6 +101,10 @@ if [[ $dev == 0 ]] && has_unicorn; then
     echo "package-release.sh: FFX_RELEASE_FEATURES has dev-unicorn (Unicorn, GPL-2.0): a release must not link it. Use --dev for a development package." >&2
     exit 2
 fi
+if [[ ",$features," == *,hardstop-test,* ]]; then
+    echo "package-release.sh: FFX_RELEASE_FEATURES has hardstop-test (a test hook that ends the game on purpose): a package must not carry it." >&2
+    exit 2
+fi
 if [[ $dev == 1 ]] && ! has_unicorn; then
     features="dev-unicorn${features:+,$features}"
 fi
@@ -245,11 +249,11 @@ cp LICENSE-MIT LICENSE-APACHE "$lic/"
 cp third_party/zvidlib-vp8/LICENSE "$lic/zvidlib-vp8-LICENSE"
 cp third_party/zvidlib-vp8/THIRD_PARTY_NOTICES.md "$lic/zvidlib-vp8-THIRD_PARTY_NOTICES.md"
 cp crates/ffx-movie/NOTICE "$lic/ffx-movie-NOTICE"
-ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core | tr -d '\r')"
+ruffle="$("$py" -I tools/release-files.py pkgdir ruffle_core --target "$target" | tr -d '\r')"
 cp "$ruffle/LICENSE.md" "$lic/ruffle-LICENSE.md"
 if [[ ",$features," == *,xr,* ]]; then
     # VR: the OpenXR loader linked in (openxr-sys's bundled OpenXR-SDK)
-    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys --features ffx-host/xr | tr -d '\r')/OpenXR-SDK"
+    oxr="$("$py" -I tools/release-files.py pkgdir openxr-sys --target "$target" --features ffx-host/xr | tr -d '\r')/OpenXR-SDK"
     cp "$oxr/LICENSE" "$lic/openxr-loader-LICENSE.txt"
     cp "$oxr/LICENSES/MIT.txt" "$lic/openxr-loader-jsoncpp-MIT.txt"
 fi
@@ -257,10 +261,19 @@ gpl=()
 if [[ $dev == 1 ]]; then
     gpl=(--allow-gpl)
     cp tools/release/unicorn-NOTICE.txt "$lic/"
-    cp "$("$py" -I tools/release-files.py pkgdir unicorn-engine-sys | tr -d '\r')/COPYING" "$lic/unicorn-COPYING"
+    cp "$("$py" -I tools/release-files.py pkgdir unicorn-engine-sys --target "$target" | tr -d '\r')/COPYING" "$lic/unicorn-COPYING"
 fi
 "$py" -I tools/release-files.py notices "$lic/THIRD-PARTY.txt" "${specs[@]}" ${gpl[@]+"${gpl[@]}"}
 "$py" -I tools/release-files.py sums "$stage"
+
+# Pin the notices that carry dependency authors' credits so an unrelated
+# matching account name does not fail the package's username check.
+notice_digest() {
+    "$py" -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$1" | tr -d '\r'
+}
+ruffle_notice="licences/ruffle-LICENSE.md=$(notice_digest "$ruffle/LICENSE.md")"
+third_party_notice="licences/THIRD-PARTY.txt=$(notice_digest "$lic/THIRD-PARTY.txt")"
+printf 'dependency notice: %s\n' "$ruffle_notice" "$third_party_notice"
 
 # no game data, nothing of this machine: the Windows user name too
 names=()
@@ -271,7 +284,7 @@ elif grep -qi microsoft /proc/version 2>/dev/null && command -v cmd.exe >/dev/nu
     w="$(cd /mnt/c 2>/dev/null && cmd.exe /c 'echo %USERNAME%' 2>/dev/null | tr -d '\r' || true)"
     [[ -n "$w" && "$w" != "%USERNAME%" ]] && names+=(--name "$w")
 fi
-checkflags=(--target "$target")
+checkflags=(--target "$target" --notice-hash "$ruffle_notice" --notice-hash "$third_party_notice")
 [[ $dev == 1 ]] && checkflags+=(--dev)
 [[ $steam == 0 ]] && checkflags+=(--without-steam)
 if [[ $dry == 1 ]]; then

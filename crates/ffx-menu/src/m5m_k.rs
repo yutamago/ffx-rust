@@ -687,7 +687,46 @@ pub mod bridge {
     /// read whole into `user_malloc` memory (size rounded up to 16, the
     /// block to 2 KB, signed, `Sg_MemSetAlign(0x40)` first; the first
     /// word cleared), which it returns.
+    ///
+    /// With the `english-text-typos` fix (`docs/fixes.md`) on, a message
+    /// file of the English text that `ffx_kernel::text_fix` has corrections
+    /// for gets them in the block before it is returned: the block is
+    /// `ffx_kernel::text_fix::GROWTH` bytes larger (a correction may
+    /// lengthen a string), the file's bytes are read back, patched, and
+    /// written over the original's. Every other file is read exactly as
+    /// without the fix.
     pub fn event_file(h: &mut impl Host, ebp: u32, kind: EventFile, name: u32) -> u32 {
+        let fix = kind == EventFile::Message
+            && ffx_bridge::fixes::on(ffx_bridge::fixes::Fix::EnglishTextTypos);
+        event_file_with(h, ebp, kind, name, fix)
+    }
+
+    /// [`event_file`] with the fix on or off (the tests call this with
+    /// both; `false` is the original, byte for byte).
+    pub fn event_file_with(
+        h: &mut impl Host,
+        ebp: u32,
+        kind: EventFile,
+        name: u32,
+        fix: bool,
+    ) -> u32 {
+        let patches = if fix {
+            ffx_kernel::text_fix::PATCHES
+        } else {
+            &[]
+        };
+        event_file_patched(h, ebp, kind, name, patches)
+    }
+
+    /// [`event_file`] with the corrections to apply (none is the original,
+    /// byte for byte; the tests give a synthetic table).
+    pub(crate) fn event_file_patched(
+        h: &mut impl Host,
+        ebp: u32,
+        kind: EventFile,
+        name: u32,
+        patches: &[ffx_kernel::text_fix::Patch],
+    ) -> u32 {
         let dir = ebp.wrapping_sub(0x44);
         let path = ebp.wrapping_sub(0xc4);
         let unified = ebp.wrapping_sub(0x1c4);
@@ -724,16 +763,68 @@ pub mod bridge {
             cdecl(h, DBG_PRINTF, &[msg, path]);
             return 0;
         }
+        let key = patch_key(h, path, patches);
         let f = cdecl(h, FIOS_OPEN, &[path, 1]);
-        let size = cdecl(h, FIOS_FILE_SIZE, &[f]).wrapping_add(0xf) & 0xffff_fff0;
+        let file_size = cdecl(h, FIOS_FILE_SIZE, &[f]);
+        let size = file_size.wrapping_add(0xf) & 0xffff_fff0;
         cdecl(h, SG_MEM_SET_ALIGN, &[0x40]);
-        let t = size.wrapping_add(0x7ff) as i32;
+        let reserve = if key.is_some() {
+            ffx_kernel::text_fix::GROWTH
+        } else {
+            0
+        };
+        let t = size.wrapping_add(reserve).wrapping_add(0x7ff) as i32;
         let block = (t.wrapping_add((t >> 31) & 0x7ff) as u32) & 0xffff_f800;
         let data = cdecl(h, USER_MALLOC, &[block]);
         h.write(data, 0u32);
         cdecl(h, FIOS_READ, &[f, data, size]);
         cdecl(h, FIOS_CLOSE, &[f]);
+        if let Some(key) = key {
+            let fixed =
+                |bytes: &[u8]| ffx_kernel::text_fix::patch_file_with(patches, &key, bytes).bytes;
+            patch_text(h, data, file_size.min(block), block, fixed);
+        }
         data
+    }
+
+    /// The `english-text-typos` key (`ffx_kernel::text_fix::english_key`)
+    /// of the file at `path`, when `patches` has corrections for it.
+    pub(crate) fn patch_key(
+        h: &impl Mem,
+        path: u32,
+        patches: &[ffx_kernel::text_fix::Patch],
+    ) -> Option<String> {
+        let mut text = [0u8; 0x80];
+        h.read_bytes(path, &mut text);
+        let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        let key = ffx_kernel::text_fix::english_key(&text[..end])?;
+        patches.iter().any(|p| p.file == key).then_some(key)
+    }
+
+    /// Replaces the `len` bytes of the file at `data` (in a block of
+    /// `block` bytes) with `patched` of them, when it gives a result and
+    /// that fits; the old bytes a shorter result leaves behind are
+    /// cleared.
+    pub(crate) fn patch_text(
+        h: &mut impl Mem,
+        data: u32,
+        len: u32,
+        block: u32,
+        patched: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) {
+        let mut bytes = vec![0u8; len as usize];
+        h.read_bytes(data, &mut bytes);
+        let Some(new) = patched(&bytes) else {
+            return;
+        };
+        if new.len() > block as usize {
+            return;
+        }
+        h.write_bytes(data, &new);
+        if new.len() < bytes.len() {
+            let gap = vec![0u8; bytes.len() - new.len()];
+            h.write_bytes(data.wrapping_add(new.len() as u32), &gap);
+        }
     }
 
     // ---- the character viewer's motion window ----
@@ -2126,5 +2217,358 @@ pub mod bridge {
         // junk read: [ebp-0x5c..ebp-0x10] never written; 0 (brief 2026-10-24)
         let e = h.rebase(UI_ELEMENT_00C5B440);
         cdecl(h, GRAPHIC_DRAW_UI_ELEMENT, &[q, e, 1, 0, 0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ffx_bridge::{Mem, VecMem};
+    use ffx_kernel::text_fix::{GROWTH, PATCHES};
+
+    use super::bridge::{patch_key, patch_text};
+
+    #[test]
+    fn the_key_is_the_english_files_with_corrections() {
+        let mut m = VecMem::new(0x1000, 0x400);
+        let mut put = |at: u32, s: &[u8]| {
+            let mut v = s.to_vec();
+            v.push(0);
+            m.write_bytes(at, &v);
+        };
+        put(
+            0x1000,
+            b"/ffx_ps2/ffx/master/new_uspc/battle/kernel/monster3.bin",
+        );
+        put(
+            0x1100,
+            b"/ffx_ps2/ffx/master/new_jppc/battle/kernel/monster3.bin",
+        );
+        put(
+            0x1200,
+            b"/ffx_ps2/ffx/master/new_uspc/battle/kernel/monster2.bin",
+        );
+        assert_eq!(
+            patch_key(&m, 0x1000, PATCHES).as_deref(),
+            Some("battle/kernel/monster3.bin")
+        );
+        assert_eq!(patch_key(&m, 0x1100, PATCHES), None, "another language");
+        assert_eq!(patch_key(&m, 0x1200, PATCHES), None, "no corrections");
+    }
+
+    #[test]
+    fn a_corrected_file_replaces_the_original_in_its_block() {
+        let mut m = VecMem::new(0x1000, 0x2000);
+        let file: Vec<u8> = (1..=100u8).collect();
+        m.write_bytes(0x1000, &file);
+        let read = |m: &VecMem, n: usize| {
+            let mut v = vec![0; n];
+            m.read_bytes(0x1000, &mut v);
+            v
+        };
+        // nothing to change: untouched
+        patch_text(&mut m, 0x1000, 100, 0x800, |_| None);
+        assert_eq!(read(&m, 100), file);
+        // longer, within the block
+        let longer: Vec<u8> = file.iter().copied().chain([7, 7, 7]).collect();
+        patch_text(&mut m, 0x1000, 100, 0x800, |b| {
+            assert_eq!(b, file);
+            Some(longer.clone())
+        });
+        assert_eq!(read(&m, 103), longer);
+        // shorter: the leftover bytes are cleared
+        let shorter = file[..90].to_vec();
+        patch_text(&mut m, 0x1000, 100, 0x800, |_| Some(shorter.clone()));
+        assert_eq!(read(&m, 90), shorter);
+        assert_eq!(read(&m, 100)[90..], [0; 10]);
+        // past the block: left as it was
+        let mut m = VecMem::new(0x1000, 0x2000);
+        m.write_bytes(0x1000, &file);
+        patch_text(&mut m, 0x1000, 100, 0x80, |_| Some(vec![9; 0x81]));
+        assert_eq!(read(&m, 100), file);
+        const { assert!(GROWTH >= 0x40) };
+    }
+
+    // ---- the loader's glue, end to end, on a scripted host ----
+
+    use ffx_graphic::host::{Conv, Host};
+    use ffx_kernel::text_fix::{Patch, Place, fnv1a, western_code};
+    use ffx_text::messages::{Message, MessageTable};
+
+    use super::bridge::{
+        DBG_PRINTF, EventFile, FIOS_CLOSE, FIOS_FILE_SIZE, FIOS_IS_FILE_EXIST, FIOS_OPEN,
+        FIOS_READ, FIOS_UNIFY_FILENAME, FMT_S, MASTER_NEW, SG_MEM_SET_ALIGN, SLASH, SPRINTF_IAT,
+        SPRINTF_S_IAT, STRSTR_IAT, TO_GET_FFX_LANG, USER_MALLOC, event_file_patched,
+    };
+
+    const STRSTR: u32 = 0xf000_0001;
+    const SPRINTF: u32 = 0xf000_0002;
+    const SPRINTF_S: u32 = 0xf000_0003;
+    /// The block `user_malloc` hands out, filled with `0xee` first.
+    const HEAP: u32 = 0x0040_0000;
+    const EBP: u32 = 0x0030_0000;
+    const NAME: u32 = 0x0020_0000;
+    const EVENT: &str = "mm/mmmc0000/mmmc0000";
+    const EVENT_KEY: &str = "event/obj_ps3/mm/mmmc0000/mmmc0000.bin";
+
+    /// The loader's callees, scripted: one file on disk, `%s` formats,
+    /// a `user_malloc` that returns [`HEAP`] and notes the block size.
+    struct Loader {
+        mem: VecMem,
+        file: Vec<u8>,
+        lang: u32,
+        /// The `user_malloc` sizes.
+        blocks: Vec<u32>,
+        /// How many times the missing-file message was printed.
+        missing: usize,
+    }
+
+    impl Mem for Loader {
+        fn read_bytes(&self, addr: u32, out: &mut [u8]) {
+            self.mem.read_bytes(addr, out);
+        }
+        fn write_bytes(&mut self, addr: u32, data: &[u8]) {
+            self.mem.write_bytes(addr, data);
+        }
+        fn image_base(&self) -> u32 {
+            self.mem.image_base()
+        }
+    }
+
+    impl Loader {
+        fn new(file: Vec<u8>, lang: u32) -> Self {
+            let mut l = Self {
+                mem: VecMem::new(0, 0x00c0_0000),
+                file,
+                lang,
+                blocks: Vec::new(),
+                missing: 0,
+            };
+            for (at, s) in [
+                (0x00b5_eab0, "%suspc/"),
+                (0x00b5_eaa8, "%sjppc/"),
+                (MASTER_NEW, "/ffx_ps2/ffx/master/new_"),
+                (0x00b5_eae8, "macro"),
+                (0x00b5_5e74, "_"),
+                (0x00b5_eb18, "monster"),
+                (0x00b5_eb38, "%sevent/obj_ps3/%s.bin"),
+                (FMT_S, "%s"),
+                (SLASH, "/"),
+                (NAME, EVENT),
+            ] {
+                l.put(at, s);
+            }
+            l.write(SPRINTF_IAT, SPRINTF);
+            l.write(SPRINTF_S_IAT, SPRINTF_S);
+            l.write(STRSTR_IAT, STRSTR);
+            l
+        }
+
+        fn put(&mut self, at: u32, s: &str) {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            self.write_bytes(at, &v);
+        }
+
+        fn string(&self, at: u32) -> String {
+            let mut v = Vec::new();
+            loop {
+                let mut b = [0u8];
+                self.read_bytes(at + v.len() as u32, &mut b);
+                if b[0] == 0 {
+                    return String::from_utf8(v).unwrap();
+                }
+                v.push(b[0]);
+            }
+        }
+
+        /// `sprintf` of a format with `%s` only.
+        fn format(&self, fmt: u32, args: &[u32]) -> String {
+            let mut args = args.iter();
+            let fmt = self.string(fmt);
+            let mut parts = fmt.split("%s");
+            let mut out = parts.next().unwrap().to_owned();
+            for part in parts {
+                out += &self.string(*args.next().expect("an argument per %s"));
+                out += part;
+            }
+            out
+        }
+    }
+
+    impl Host for Loader {
+        fn call(&mut self, addr: u32, conv: Conv, args: &[u32]) -> u32 {
+            assert_eq!(conv, Conv::Cdecl);
+            match addr {
+                TO_GET_FFX_LANG => self.lang,
+                STRSTR => {
+                    let (hay, needle) = (self.string(args[0]), self.string(args[1]));
+                    assert_ne!(needle, "");
+                    hay.find(&needle).map_or(0, |i| args[0] + i as u32)
+                }
+                SPRINTF => {
+                    let s = self.format(args[1], &args[2..]);
+                    self.put(args[0], &s);
+                    s.len() as u32
+                }
+                SPRINTF_S => {
+                    let s = self.format(args[2], &args[3..]);
+                    assert!(s.len() < args[1] as usize);
+                    self.put(args[0], &s);
+                    s.len() as u32
+                }
+                FIOS_UNIFY_FILENAME => {
+                    let s = self.string(args[0]);
+                    self.put(args[1], &s);
+                    0
+                }
+                FIOS_IS_FILE_EXIST => 1,
+                FIOS_OPEN => 7,
+                FIOS_FILE_SIZE => self.file.len() as u32,
+                SG_MEM_SET_ALIGN | FIOS_CLOSE => 0,
+                USER_MALLOC => {
+                    self.blocks.push(args[0]);
+                    self.write_bytes(HEAP, &vec![0xee; args[0] as usize]);
+                    HEAP
+                }
+                FIOS_READ => {
+                    assert_eq!(args[0], 7);
+                    let n = (args[2] as usize).min(self.file.len());
+                    let file = self.file[..n].to_vec();
+                    self.write_bytes(args[1], &file);
+                    args[2]
+                }
+                DBG_PRINTF => {
+                    self.missing += 1;
+                    0
+                }
+                other => panic!("call to {other:#x}"),
+            }
+        }
+
+        fn scratch(&mut self) -> u32 {
+            0
+        }
+    }
+
+    fn encode(s: &str) -> Vec<u8> {
+        s.chars().map(|c| western_code(c).unwrap()).collect()
+    }
+
+    /// A message file of three strings: `pad` filler bytes, "hello",
+    /// and `text` (message 2).
+    fn file_of(pad: usize, text: &str) -> Vec<u8> {
+        MessageTable {
+            messages: [vec![0x30; pad], encode("hello"), encode(text)]
+                .into_iter()
+                .map(|t| Message {
+                    text: Some(t),
+                    flags: 0,
+                    alternate: None,
+                })
+                .collect(),
+        }
+        .write()
+        .unwrap()
+    }
+
+    /// The filler that puts the file within 16 bytes under a 2 KB
+    /// boundary, so that a reserve of `GROWTH` bytes changes the block.
+    fn pad_for(text: &str) -> usize {
+        (0..0x900)
+            .find(|&pad| file_of(pad, text).len() > 0x7f0)
+            .unwrap()
+    }
+
+    fn patch(text: &str, find: &'static str, replace: &'static str) -> Patch {
+        let shipped = encode(text);
+        Patch {
+            file: EVENT_KEY,
+            place: Place::Message { index: 2 },
+            len: shipped.len(),
+            hash: fnv1a(&shipped),
+            find,
+            replace,
+        }
+    }
+
+    /// The block `user_malloc` is asked for a file of `n` bytes: the size
+    /// rounded up to 16, plus `reserve`, rounded up to 2 KB.
+    fn block_of(n: usize, reserve: u32) -> u32 {
+        (((n as u32 + 0xf) & !0xf) + reserve + 0x7ff) & !0x7ff
+    }
+
+    fn load(l: &mut Loader, patches: &[Patch]) -> u32 {
+        event_file_patched(l, EBP, EventFile::Message, NAME, patches)
+    }
+
+    fn bytes(l: &Loader, at: u32, n: usize) -> Vec<u8> {
+        let mut v = vec![0; n];
+        l.read_bytes(at, &mut v);
+        v
+    }
+
+    const SHIPPED: &str = "tell youthe truth";
+
+    #[test]
+    fn the_loader_with_the_fix_off_is_the_original() {
+        let pad = pad_for(SHIPPED);
+        let file = file_of(pad, SHIPPED);
+        assert!(file.len() <= 0x800);
+        // no corrections: no reserve, the file untouched, the block's own
+        // bytes after it
+        let mut l = Loader::new(file.clone(), 1);
+        let data = load(&mut l, &[]);
+        assert_eq!(data, HEAP);
+        assert_eq!(l.blocks, [block_of(file.len(), 0)]);
+        assert_eq!(bytes(&l, data, file.len()), file);
+        assert_eq!(bytes(&l, data + file.len() as u32, 1), [0xee]);
+        assert_eq!(l.missing, 0);
+        // corrections for another file: the same
+        let mut other = patch(SHIPPED, "youthe", "you the");
+        other.file = "event/obj_ps3/mm/mmmc0001/mmmc0001.bin";
+        let mut l = Loader::new(file.clone(), 1);
+        load(&mut l, &[other]);
+        assert_eq!(l.blocks, [block_of(file.len(), 0)]);
+        assert_eq!(bytes(&l, HEAP, file.len()), file);
+    }
+
+    #[test]
+    fn the_loader_with_the_fix_on_corrects_the_file_in_a_larger_block() {
+        let pad = pad_for(SHIPPED);
+        let file = file_of(pad, SHIPPED);
+        assert_ne!(block_of(file.len(), 0), block_of(file.len(), GROWTH));
+
+        // longer: "youthe" -> "you the"
+        let mut l = Loader::new(file.clone(), 1);
+        let data = load(&mut l, &[patch(SHIPPED, "youthe", "you the")]);
+        assert_eq!(data, HEAP);
+        assert_eq!(l.blocks, [block_of(file.len(), GROWTH)]);
+        let want = file_of(pad, "tell you the truth");
+        assert_eq!(want.len(), file.len() + 1);
+        assert_eq!(bytes(&l, data, want.len()), want);
+
+        // shorter: the old tail is zeroed, the block's own bytes follow
+        let mut l = Loader::new(file.clone(), 1);
+        load(&mut l, &[patch(SHIPPED, "youthe", "the")]);
+        let want = file_of(pad, "tell the truth");
+        assert!(want.len() < file.len());
+        assert_eq!(bytes(&l, HEAP, want.len()), want);
+        let gap = file.len() - want.len();
+        assert_eq!(bytes(&l, HEAP + want.len() as u32, gap), vec![0; gap]);
+        assert_eq!(bytes(&l, HEAP + file.len() as u32, 1), [0xee]);
+
+        // the string is not the shipped one: the reserve is taken (the
+        // file is one with corrections), the bytes are untouched
+        let mut l = Loader::new(file.clone(), 1);
+        load(&mut l, &[patch("some other text", "youthe", "you the")]);
+        assert_eq!(l.blocks, [block_of(file.len(), GROWTH)]);
+        assert_eq!(bytes(&l, HEAP, file.len()), file);
+
+        // another language's file is never corrected
+        let mut l = Loader::new(file.clone(), 0);
+        load(&mut l, &[patch(SHIPPED, "youthe", "you the")]);
+        assert_eq!(l.blocks, [block_of(file.len(), 0)]);
+        assert_eq!(bytes(&l, HEAP, file.len()), file);
+        assert_eq!(l.missing, 0);
     }
 }
